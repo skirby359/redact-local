@@ -145,6 +145,134 @@ def _word_name_position(text: str, a: int, b: int) -> bool | None:
     return True
 
 
+# ── Cyrillic names ─────────────────────────────────────────────────────────
+# The English model doesn't find names in Russian, Ukrainian or Belarusian text. In those
+# languages only proper nouns are capitalized mid-sentence, so capitalization does most of
+# the work: two or more capitalized words together, a common first name in any case form,
+# or a surname or patronymic ending. Places caught this way are cosmetic over-redaction.
+
+# Common first names and short forms. Left out on purpose: names that are ordinary words
+# (Вера, Надежда, Любовь, Роман, Лев, Слава, Роза, Лилия, Мила, Люба, Майя, Тёма).
+_CYR_GIVEN = """
+    александр алексей анатолий андрей антон аркадий арсений артём артур богдан борис вадим валентин
+    валерий василий вениамин виктор виталий владимир владислав всеволод вячеслав геннадий георгий
+    герман глеб григорий давид даниил данила денис дмитрий евгений егор елисей ефим захар иван игорь
+    илья иннокентий кирилл константин леонид максим марат марк матвей мирон михаил никита николай
+    олег павел пётр платон родион ростислав руслан рустам савелий святослав семён сергей станислав
+    степан тимофей тимур тихон фёдор филипп эдуард эльдар юрий яков ян ярослав альберт камиль ринат
+    александра алёна алина алиса алла анастасия ангелина анна антонина арина валентина валерия
+    варвара василиса вероника виктория галина дарья диана дина ева евгения екатерина елена
+    елизавета жанна зинаида злата зоя инна ирина карина кира кристина ксения лариса лидия людмила
+    маргарита марина мария милана нина оксана олеся ольга полина раиса светлана снежана софия софья
+    стефания таисия тамара татьяна ульяна эвелина эльвира юлия яна
+    саша лёша андрюша боря вадик валера вася витя вова володя влад гена гоша гриша дима женя жора
+    ваня костя лёня макс миша коля паша петя рома серёжа стас стёпа федя юра яша настя аня катя
+    лена лиза маша наташа оля света соня таня юля ира даша ксюша люда галя варя вика валя надя даня
+    олександр олексій андрій анатолій василь віктор віталій володимир дмитро євген ігор микола
+    михайло остап павло петро сергій тарас юрій олена ірина наталія наталя тетяна ганна катерина
+    світлана леся соломія христина аляксандр аляксей уладзімір сяргей мікола святлана
+"""
+# Case endings, so "Тимофею", "Анны", "Сергею" match "Тимофей", "Анна", "Сергей".
+_CYR_ENDINGS = ("", "а", "я", "у", "ю", "ом", "ем", "е", "ы", "и", "і", "ой", "ей", "ою", "ею")
+_CYR_STEM_EXTRA = {"павел": "павл", "пётр": "петр"}  # the vowel drops: Павла, Петра
+
+
+def _cyr_norm(word: str) -> str:
+    return word.lower().replace("ё", "е")
+
+
+def _cyr_given_forms() -> frozenset[str]:
+    forms = set()
+    for name in _CYR_GIVEN.split():
+        n = _cyr_norm(name)
+        stems = {n[:-1] if n[-1] in "аяйьоі" else n, _cyr_norm(_CYR_STEM_EXTRA.get(name, n))}
+        forms.add(n)
+        forms.update(s + e for s in stems for e in _CYR_ENDINGS)
+    return frozenset(forms)
+
+
+CYR_GIVEN_FORMS = _cyr_given_forms()
+_CYR_UP = "А-ЯЁЄІЇҐЎ"
+_CYR_LOW = "а-яёєіїґў"
+_CYR_CAP_WORD = re.compile(rf"(?<![^\W\d_])[{_CYR_UP}][{_CYR_LOW}ʼ'’]+(?:-[{_CYR_UP}][{_CYR_LOW}ʼ'’]+)?(?![^\W\d_])")
+_CYR_PATRONYMIC = re.compile(r"(?:ович|евич|ьич|инич)(?:а|у|ем|е)?$|(?:овн|евн|ичн)(?:а|ы|е|у|ой)$")
+_CYR_SURNAME = re.compile(
+    r"(?:ов|ев|ин|ын)(?:а|у|ым|ой|е|ых|ыми|ы)?$|(?:ск|цк)(?:ий|ая|ого|ому|им|ом|ой|ую|ие|их)$|(?:енко|чук|юк|ук)$"
+)
+# Places with a surname ending that come up often enough to spare.
+_CYR_PLACES = frozenset("киев ростов саратов берлин пекин харьков чернигов псков тамбов кишинев иваново".split())
+
+
+def _cyr_initial(text: str, a: int) -> bool:
+    """True if a sentence (or line) starts at text[a]."""
+    i = a - 1
+    while i >= 0 and text[i] in " \t«»\"'„“”(—–-":
+        i -= 1
+    return i < 0 or text[i] in "\n.!?…"
+
+
+def _cyr_name_like(word: str, initial: bool) -> bool:
+    w = _cyr_norm(word)
+    if w in CYR_GIVEN_FORMS or _CYR_PATRONYMIC.search(w):
+        return True
+    head = w.split("-")[0]
+    place = any(head.startswith(p) and len(head) - len(p) <= 2 for p in _CYR_PLACES)  # "Киеве", "Ростова"
+    return not initial and bool(_CYR_SURNAME.search(w)) and not place
+
+
+_CYR_LETTER = re.compile(rf"[{_CYR_UP}{_CYR_LOW}]")
+_ANY_WORD = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
+
+
+def model_person_parts(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """A name the English model found in Cyrillic text, cut down to what can be a name.
+
+    The model can't read Cyrillic and tags lowercase words too ("ответил Тимофею"). Kept:
+    capitalized words, except one that starts a sentence without looking like a name
+    ("Привет"); a surname ending counts there, since the model agrees it is a name.
+    """
+    keep = []
+    for m in _ANY_WORD.finditer(text, start, end):
+        w = m.group(0)
+        if not w[0].isupper() or (w.isupper() and len(w) > 1):
+            continue
+        if _CYR_LETTER.search(w) and _cyr_initial(text, m.start()) and not _cyr_name_like(w, False):
+            continue
+        if keep and text[keep[-1][1]:m.start()] == " ":
+            keep[-1] = (keep[-1][0], m.end())
+        else:
+            keep.append(m.span())
+    return keep
+
+
+def cyrillic_names(text: str) -> list[tuple[int, int]]:
+    """Spans of likely personal names in Cyrillic text."""
+    words = list(_CYR_CAP_WORD.finditer(text))
+    runs: list[list[re.Match]] = []
+    for m in words:
+        if runs and text[runs[-1][-1].end():m.start()] == " ":
+            runs[-1].append(m)
+        else:
+            runs.append([m])
+    out = []
+    for run in runs:
+        first = run[0]
+        initial = _cyr_initial(text, first.start())
+        if len(run) >= 2:
+            ls = text.rfind("\n", 0, first.start()) + 1
+            le = text.find("\n", run[-1].end())
+            line = text[ls:len(text) if le < 0 else le].strip(" \t.,;:!?«»\"'()—–-")
+            whole_line = line == text[first.start():run[-1].end()]
+            if initial and not whole_line and not _cyr_name_like(first.group(0), True):
+                run = run[1:]     # "Привет Тимофей": the greeting starts the sentence
+                initial = False
+        if len(run) >= 2:
+            out.append((run[0].start(), run[-1].end()))
+        elif run and _cyr_name_like(run[0].group(0), initial):
+            out.append(run[0].span())
+    return out
+
+
 def ocr_ranges(text: str) -> list[tuple[int, int]]:
     """Where the OCR'd text is: from each "[OCR]" line to the next page break or the end."""
     out = []
@@ -433,6 +561,10 @@ class Engine:
                 name = (r.recognition_metadata or {}).get("recognizer_name", "Presidio")
                 detector = "spaCy NER" if name == "SpacyRecognizer" else f"Presidio {name}"
                 prio = P_PERSON if cat == "PERSON" else (P_POLICY if cat in POLICY_CATEGORIES else P_STRUCT)
+                if cat == "PERSON" and _CYR_LETTER.search(text[start:end]):
+                    for a, b in model_person_parts(text, start, end):
+                        candidates.append(Span(a, b, cat, detector, ident_for(cat, text[a:b]), priority=prio))
+                    continue
                 candidates.append(Span(start, end, cat, detector, ident_for(cat, text[start:end]), priority=prio))
 
         # Our regexes
@@ -586,6 +718,8 @@ class Engine:
             if word.lower() in WORD_NAMES and _word_name_position(text, m.start(), m.end()):
                 out.append(Span(m.start(), m.end(), "PERSON", "first name that is also a word",
                                 ident_for("PERSON", word), priority=P_PERSON))
+        for a, b in cyrillic_names(text):
+            out.append(Span(a, b, "PERSON", "Cyrillic name", ident_for("PERSON", text[a:b]), priority=P_PERSON))
         return out
 
     def _protected_spans(self, text: str) -> list[tuple[int, int, str]]:

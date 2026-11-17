@@ -550,6 +550,11 @@ def _summary(profile, results: list[FileResult], skipped, registry: Registry, bl
             "pdf_ocr": sum(fr.extracted.ocr_pages for fr in ok if fr.extracted.kind == "pdf"),
             "embedded_images_ocr": sum(fr.extracted.ocr_regions for fr in ok),
             "images_ocr": sum(fr.extracted.images_ocr for fr in ok),
+            # OCR lines re-read with the Cyrillic model; lines that look like misread Cyrillic
+            # with no model installed, and the files they are in (names there may be missed).
+            "cyrillic_lines": sum(fr.extracted.cyrillic_lines for fr in ok),
+            "cyrillic_unread": sum(fr.extracted.cyrillic_unread for fr in ok),
+            "cyrillic_unread_files": sum(1 for fr in ok if fr.extracted.cyrillic_unread),
         },
         "redactions": {
             "total": sum(by_cat.values()),

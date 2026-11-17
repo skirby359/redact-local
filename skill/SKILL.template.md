@@ -90,6 +90,12 @@ an earlier output couldn't be removed · 5 `check` found something to review, or
 read the output folder until a rerun no longer shows it.** That file may carry an older,
 less-redacted name.
 
+**If the CLI prints a WARNING about Cyrillic read as Latin letters**, the Cyrillic OCR
+model isn't installed and names in those images may be left in. Tell the user. Offer to
+install the model (`scripts/fetch_ocr_models.py`, a one-time download that needs their OK)
+and rerun. Don't read those files until a rerun no longer shows the warning, or the user
+has checked them by hand.
+
 Running on a subfolder or a single file uses the matter it belongs to (the CLI prints
 which), so `run` the matter folder itself the first time. If the matter already has a
 `redacted` subfolder of the user's own, the run stops with exit 1 and asks them to rename

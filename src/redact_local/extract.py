@@ -6,6 +6,10 @@
   Portfolio is just a cover page plus these, and a page can carry a paperclip
   attachment.
 - PNG/JPG/WEBP/BMP/TIFF/GIF: RapidOCR (ONNX models bundled in the package).
+  Its default model reads Latin and Chinese script only: Cyrillic comes out as
+  lookalike Latin ("npoeKToB" for "проектов"). Lines that look like that are
+  re-read with the East Slavic model if scripts/fetch_ocr_models.py installed it,
+  and counted as unread Cyrillic (flagged for a manual check) if not.
 - TXT/MD: read as text. EML: headers and body; attachments are named, not opened.
 - DOCX: paragraphs, tables, headers and footers (python-docx, if installed).
 
@@ -21,7 +25,9 @@ netguard.install()
 import email  # noqa: E402
 import io  # noqa: E402
 import logging  # noqa: E402
+import os  # noqa: E402
 import re  # noqa: E402
+import sys  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 from email import policy  # noqa: E402
 from html.parser import HTMLParser  # noqa: E402
@@ -62,6 +68,8 @@ class Extracted:
     attachments: int = 0           # files attached to a PDF that were read
     attachments_skipped: int = 0   # not opened: an unsupported type, or an email's attachment
     attachments_failed: int = 0    # attached to a PDF but couldn't be read: the run is partial
+    cyrillic_lines: int = 0        # OCR lines re-read with the Cyrillic model
+    cyrillic_unread: int = 0       # OCR lines that look like misread Cyrillic, left as read (no model)
     notes: list[str] = field(default_factory=list)  # private: shown in review.html only
 
 
@@ -73,6 +81,23 @@ def _read(src: Path | bytes) -> bytes:
 # ── OCR ────────────────────────────────────────────────────────────────────
 
 _OCR = None
+CYRILLIC_MODEL = "eslav_PP-OCRv5_rec_mobile.onnx"   # Russian, Ukrainian, Belarusian, and Latin
+_MIN_SCORE = 0.5                                     # RapidOCR's own text_score: lines below it are dropped
+# OCR lines re-read in Cyrillic, and lines that looked misread with no model to re-read them.
+# extract() reports the change over one file.
+_STATS = {"cyrillic": 0, "unread": 0}
+
+
+def models_dir() -> Path:
+    """Where scripts/fetch_ocr_models.py puts optional models: inside the venv, so they stay
+    out of synced folders. REDACT_LOCAL_MODELS overrides it."""
+    env = os.environ.get("REDACT_LOCAL_MODELS")
+    return Path(env) if env else Path(sys.prefix) / "share" / "redact-local" / "models"
+
+
+def cyrillic_model_path() -> Path | None:
+    p = models_dir() / CYRILLIC_MODEL
+    return p if p.is_file() else None
 
 
 def _ocr_engine():
@@ -80,8 +105,134 @@ def _ocr_engine():
     if _OCR is None:
         from rapidocr_onnxruntime import RapidOCR
 
-        _OCR = RapidOCR()
+        engine = RapidOCR()
+        engine.text_recognizer = _ScriptAwareRecognizer(engine.text_recognizer, _cyrillic_recognizer())
+        _OCR = engine
     return _OCR
+
+
+def _cyrillic_recognizer():
+    path = cyrillic_model_path()
+    if path is None:
+        return None
+    from rapidocr_onnxruntime.ch_ppocr_v3_rec import TextRecognizer
+
+    # The model carries its own character list, which TextRecognizer reads.
+    return TextRecognizer({"model_path": str(path), "use_cuda": False, "rec_img_shape": [3, 48, 320],
+                           "rec_batch_num": 6})
+
+
+# What the default model makes of Cyrillic: Greek or Cyrillic letters from its own character
+# set, lowercase-uppercase flips inside a word ("npoeKToB", "MeHA"), and digits glued to
+# lowercase letters (6 for б, 3 for з, 4 for ч, 0 for о: "6onee", "3OByT").
+_CYR_OR_GREEK = re.compile(r"[Ͱ-ϿЀ-ӿ]")
+_OCR_TOKEN = re.compile(r"[A-Za-z0-9]+")
+_ORDINAL = re.compile(r"\d+(?:st|nd|rd|th|s)")
+_GLUED_DIGIT = re.compile(r"[a-z][0346]|[0346][a-z]")
+# A flip into a capital that isn't the start of a lowercase run ("GitHub", "iPhone" are fine).
+_ODD_FLIP = re.compile(r"[a-z][A-Z](?:[A-Z0-9]|[a-z]?$)")
+
+
+def _garbled(token: str) -> bool:
+    if sum(c.isalpha() for c in token) < 2 or _ORDINAL.fullmatch(token):
+        return False
+    flips = len(re.findall(r"[a-z][A-Z]", token))
+    return bool(_GLUED_DIGIT.search(token)) or flips >= 2 or bool(_ODD_FLIP.search(token))
+
+
+def misread_cyrillic(line: str) -> bool:
+    """True if an OCR line from the default model looks like Cyrillic read as Latin."""
+    if _CYR_OR_GREEK.search(line):
+        return True
+    tokens = [t for t in _OCR_TOKEN.findall(line) if sum(c.isalpha() for c in t) >= 2]
+    if not tokens:
+        return False
+    bad = sum(1 for t in tokens if _garbled(t))
+    return bad >= 1 and bad / len(tokens) >= 0.3 and (bad >= 2 or len(tokens) <= 2)
+
+
+_LAT_TO_CYR = str.maketrans("aceopxyACEHKMOPTXB", "асеорхуАСЕНКМОРТХВ")
+_CYR_TO_LAT = str.maketrans("асеорхуАСЕНКМОРТХВіІјЈѕЅ", "aceopxyACEHKMOPTXBiIjJsS")
+
+
+def _is_cyr(c: str) -> bool:
+    return "Ѐ" <= c <= "ӿ"
+
+
+def _cyr_share(text: str) -> float:
+    letters = [c for c in text if c.isalpha()]
+    return sum(map(_is_cyr, letters)) / len(letters) if letters else 0.0
+
+
+def fix_homoglyphs(text: str) -> str:
+    """Make each word one script: a Latin "a" in a Cyrillic word becomes "а", a Cyrillic "о"
+    in a Latin word becomes "o". Mixed words don't match names or keep-list terms."""
+    def fix(m: re.Match) -> str:
+        w = m.group(0)
+        cyr = sum(map(_is_cyr, w))
+        lat = sum(1 for c in w if c.isascii() and c.isalpha())
+        if cyr > lat:
+            return w.translate(_LAT_TO_CYR)
+        if lat > cyr:
+            return w.translate(_CYR_TO_LAT)
+        return w
+    return re.sub(r"[^\W\d_]+", fix, text)
+
+
+def _merge(default: str, cyrillic: str) -> str:
+    """The Cyrillic model's line, keeping the default model's reading of Latin words when the
+    two split the line into the same words (the Cyrillic model reads "GitHub" as "GitНиb")."""
+    dw, cw = default.split(" "), cyrillic.split(" ")
+    if len(dw) != len(cw):
+        return fix_homoglyphs(cyrillic)
+    out = []
+    for d, c in zip(dw, cw):
+        c = fix_homoglyphs(c)
+        # A word that is still partly Latin after the fix ("GіtНиb") is a Latin word the
+        # Cyrillic model misread; the default model read it.
+        latin_left = any(ch.isascii() and ch.isalpha() for ch in c)
+        out.append(d if latin_left and not _CYR_OR_GREEK.search(d) else c)
+    return " ".join(out)
+
+
+class _ScriptAwareRecognizer:
+    """RapidOCR's recognizer, with lines that look like misread Cyrillic re-read by the
+    Cyrillic model. Its line wins only if it is mostly Cyrillic, so English stays with the
+    default model. Once two lines in a picture turn out Cyrillic, the rest are re-read too,
+    which catches Cyrillic lines that happened to look like plain Latin ("He Mory")."""
+
+    def __init__(self, base, cyrillic):
+        self.base = base
+        self.cyrillic = cyrillic
+
+    def __call__(self, crops):
+        res, elapse = self.base(crops)
+        res = [list(r) for r in res]
+        suspects = [i for i, (text, _score) in enumerate(res) if misread_cyrillic(text)]
+        if not suspects:
+            return res, elapse
+        if self.cyrillic is None:
+            _STATS["unread"] += len(suspects)
+            return res, elapse
+        replaced, more = self._reread(crops, res, suspects)
+        elapse += more
+        if replaced >= 2:
+            done = set(suspects)
+            n, more = self._reread(crops, res, [i for i in range(len(res)) if i not in done])
+            replaced, elapse = replaced + n, elapse + more
+        _STATS["cyrillic"] += replaced
+        return res, elapse
+
+    def _reread(self, crops, res, idx) -> tuple[int, float]:
+        if not idx:
+            return 0, 0.0
+        found, elapse = self.cyrillic([crops[i] for i in idx])
+        n = 0
+        for i, (text, score) in zip(idx, found):
+            if float(score) >= _MIN_SCORE and _cyr_share(text) >= 0.5:
+                res[i] = [_merge(res[i][0], text), score]
+                n += 1
+        return n, elapse
 
 
 def ocr_array(rgb) -> str:
@@ -471,6 +622,16 @@ def _extract(src: Path | bytes, ext: str, depth: int = 0, budget: list[int] | No
 
 
 def extract(path: Path) -> Extracted:
+    before = dict(_STATS)
     ex = _extract(path, path.suffix.lower())
     ex.text = normalize_text(ex.text)
+    ex.cyrillic_lines = _STATS["cyrillic"] - before["cyrillic"]
+    ex.cyrillic_unread = _STATS["unread"] - before["unread"]
+    if ex.cyrillic_lines:
+        ex.notes.append(f"{ex.cyrillic_lines} OCR line(s) re-read with the Cyrillic model.")
+    if ex.cyrillic_unread:
+        ex.notes.append(
+            f"{ex.cyrillic_unread} OCR line(s) look like Cyrillic read as Latin letters. The Cyrillic OCR model "
+            "isn't installed, so names in them may not be caught: check this file by hand, or run "
+            "scripts/fetch_ocr_models.py and rerun.")
     return ex

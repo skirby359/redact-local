@@ -110,8 +110,15 @@ def cmd_run(args) -> int:
         read.append(f"{_plural(pg['images_ocr'], 'image file')} OCR")
     if f["attachments_read"]:
         read.append(_plural(f["attachments_read"], "file attached to a PDF", "files attached to PDFs"))
+    if pg.get("cyrillic_lines"):
+        read.append(f"{_plural(pg['cyrillic_lines'], 'OCR line')} read as Cyrillic")
     if read:
         print("Read: " + "; ".join(read))
+    if pg.get("cyrillic_unread"):
+        print(f"WARNING: {_plural(pg['cyrillic_unread'], 'OCR line')} in {_plural(pg['cyrillic_unread_files'], 'file')} "
+              "look like Cyrillic read as Latin letters, and the Cyrillic OCR model isn't installed. Names in them "
+              "may not be caught. Install it (scripts/fetch_ocr_models.py) and rerun, or check those files by hand "
+              "(the review sheet's Files table names them).")
     cats = ", ".join(f"{c} {n}" for c, n in sorted(r["by_category"].items(), key=lambda kv: -kv[1]))
     print(f"Redactions: {r['total']} ({r['distinct_values']} distinct)" + (f": {cats}" if cats else ""))
     print(f"Kept: {k['keep_list_occurrences']} keep-list occurrence(s), {k['kept_by_rule']} by rule, "

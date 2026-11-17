@@ -45,7 +45,7 @@ CHECK_TXT, CHECK_JSON = "check.txt", "check.json"
 _PH = re.compile(r"\[([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*)\]")
 _CONTACT_SUFFIX = re.compile(r"-(?:EMAIL|PHONE|HANDLE)(?:-\d+)?$")
 _NOTE = re.compile(r"#\s*\[([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*)\]")
-_WORD = r"[A-Za-z][A-Za-z'’-]*"
+_WORD = r"[^\W\d_](?:[^\W\d_]|['’-])*"   # any script: a Cyrillic surname beside a placeholder counts too
 # Words that sit next to a name without being part of it.
 _BESIDE_NAMES = {
     "dear", "hi", "hello", "hey", "mr", "mrs", "ms", "miss", "mx", "dr", "attn", "re", "fwd", "fw",
