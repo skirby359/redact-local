@@ -230,3 +230,101 @@ def test_eml_and_docx(matter):
     outs = outputs(matter)
     assert "[CLIENT]" in outs["mail.eml.txt"] and "[CLIENT-EMAIL]" in outs["mail.eml.txt"]
     assert "Declaration of [CLIENT]" in outs["decl.docx.txt"]
+
+
+def test_docx_pictures_are_read_where_they_sit(tmp_path):
+    # A screenshot pasted under a typed caption: the text in it follows the caption.
+    import docx
+
+    shot = render_png(tmp_path / "shot.png", [f"Hi {CLIENT}", "the rent is overdue"])
+    d = docx.Document()
+    d.add_paragraph("Notice received on 3 May")
+    d.add_picture(str(shot))
+    d.add_paragraph("My note written afterwards")
+    path = tmp_path / "notice.docx"
+    d.save(str(path))
+    ex = extract.extract(path)
+    text = ex.text.lower()
+    assert ex.kind == "docx" and ex.ocr_regions == 1 and ex.images_unread == 0
+    assert "[text in embedded image]" in ex.text
+    assert text.index("3 may") < text.index("fakerton") < text.index("written afterwards")
+    assert "overdue" in text
+
+
+def test_docx_pictures_in_tables_and_headers_are_read(tmp_path):
+    import docx
+
+    cell_shot = render_png(tmp_path / "cell.png", ["Invoice total 4471029"])
+    head_shot = render_png(tmp_path / "head.png", ["Zorbleflax Property Management"])
+    d = docx.Document()
+    d.sections[0].header.paragraphs[0].add_run().add_picture(str(head_shot))
+    table = d.add_table(rows=1, cols=2)
+    table.cell(0, 0).text = "Receipt"
+    table.cell(0, 1).paragraphs[0].add_run().add_picture(str(cell_shot))
+    path = tmp_path / "receipt.docx"
+    d.save(str(path))
+    ex = extract.extract(path)
+    assert ex.ocr_regions == 2
+    assert "4471029" in ex.text and "zorbleflax" in ex.text.lower()
+    assert ex.text.index("Receipt") < ex.text.index("4471029")
+
+
+def test_docx_repeated_picture_is_read_once_and_tiny_ones_are_skipped(tmp_path, monkeypatch):
+    import docx
+    from PIL import Image
+
+    shot = render_png(tmp_path / "shot.png", [f"Call {CLIENT}"])
+    dot = tmp_path / "dot.png"
+    Image.new("RGB", (6, 6), "black").save(dot)
+    d = docx.Document()
+    d.add_picture(str(shot))
+    d.add_picture(str(dot))
+    d.add_picture(str(shot))
+    path = tmp_path / "twice.docx"
+    d.save(str(path))
+    calls = []
+    real = extract.ocr_array
+    monkeypatch.setattr(extract, "ocr_array", lambda rgb: (calls.append(1), real(rgb))[1])
+    ex = extract.extract(path)
+    assert len(calls) == 1 and ex.ocr_regions == 1 and ex.images_unread == 0
+    assert ex.text.lower().count("fakerton") == 2      # shown at both places
+
+
+def test_docx_picture_that_cannot_be_opened_is_counted(tmp_path):
+    # An old vector picture, or a damaged one: counted and noted, the rest of the file still read.
+    import zipfile
+
+    import docx
+
+    shot = render_png(tmp_path / "shot.png", ["Some text"])
+    d = docx.Document()
+    d.add_paragraph("Typed line above the picture")
+    d.add_picture(str(shot))
+    good = tmp_path / "good.docx"
+    d.save(str(good))
+    bad = tmp_path / "bad.docx"
+    with zipfile.ZipFile(good) as src, zipfile.ZipFile(bad, "w", zipfile.ZIP_DEFLATED) as dst:
+        for item in src.infolist():
+            data = src.read(item.filename)
+            dst.writestr(item, b"not a picture" if item.filename.startswith("word/media/") else data)
+    ex = extract.extract(bad)
+    assert "Typed line above the picture" in ex.text
+    assert ex.images_unread == 1 and ex.ocr_regions == 0
+    assert any("could not be read" in n for n in ex.notes)
+
+
+def test_docx_picture_output_is_redacted(matter, tmp_path):
+    import docx
+
+    shot = render_png(tmp_path / "shot.png", [f"Hi {CLIENT}", "your rent for @qfakerton is overdue"])
+    d = docx.Document()
+    d.add_paragraph("Screenshots of the rent notices")
+    d.add_picture(str(shot))
+    d.save(str(matter / "Rent notices.docx"))
+    result = run(matter)
+    out = outputs(matter)["Rent notices.docx.txt"]
+    assert "[CLIENT]" in out and "overdue" in out.lower()
+    assert "fakerton" not in out.lower()
+    assert "1 picture(s) OCR'd" in out.splitlines()[0]
+    assert result.summary["pages"]["embedded_images_ocr"] == 1
+    assert result.summary["files"]["pictures_unread"] == 0

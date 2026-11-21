@@ -335,7 +335,7 @@ Alone on a line with no closing above, one is listed as a possible miss. The wor
 `WORD_NAMES` in `detect.py`. Lowercase ("hi will,") isn't caught.
 
 **Metadata is never read.** Only text goes to the output: PDF page text and OCR, image
-OCR, DOCX body, tables, headers and footers, and email headers and body. PDF document
+OCR, DOCX body, tables, headers, footers and the text in its pictures, and email headers and body. PDF document
 properties (author, title), image EXIF (camera, GPS) and DOCX core properties (author,
 last modified by) are not extracted, so they never reach the output folder.
 
@@ -549,7 +549,14 @@ venv, so lift it while updating packages).
   rest are counted as "not opened"; one that can't be read makes the run partial (exit 4).
 - PDF comments (sticky notes, comments on highlights) aren't extracted. Text boxes drawn on
   the page are.
-- DOCX: footnotes, comments and text boxes aren't extracted.
+- DOCX: footnotes, comments and text boxes aren't extracted. Pictures placed in the file
+  (a screenshot pasted under a caption) are OCR'd where they sit and marked
+  `[text in embedded image]`; pictures smaller than a line of text are skipped. A picture in
+  an old vector format (EMF, WMF) is read only where the imaging library can render it,
+  which is on Windows. One that can't be opened is counted, the run prints how many, and
+  the review sheet's Files table names the file: its text isn't in the output, so check
+  that file by hand. Text read from a picture gets the ordinary rules, not the extra ones
+  for scanned pages (form labels, names the OCR misspelled).
 - Licence plates are found only beside a label. A plate in a column of a form whose header
   row lists several labels ("COLOR LICENSE NO. MILEAGE") can't be tied to its column.
 - Email display names: a person's name made of business words ("Rose Law") is left to the

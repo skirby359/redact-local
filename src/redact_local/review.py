@@ -130,6 +130,11 @@ def write(path: Path, *, matter: Path, out_dir: Path, profile, files: list, skip
                     bits.append(f"{ex.attachments} attached file(s) read")
                 if ex.attachments_failed:
                     bits.append(f"{ex.attachments_failed} attached file(s) could not be read")
+            elif ex.kind == "docx":
+                if ex.ocr_regions:
+                    bits.append(f"{ex.ocr_regions} picture(s) OCR'd")
+                if ex.images_unread:
+                    bits.append(f"{ex.images_unread} picture(s) could not be read")
             detail = _e("; ".join(bits))
             if ex.notes:
                 detail += "<br><span class=small>" + "<br>".join(_e(n) for n in ex.notes) + "</span>"

@@ -512,6 +512,8 @@ def _header(profile: str, fr: FileResult) -> str:
         how += f", {ex.pages} page(s)" + (f", {ex.ocr_pages} OCR'd" if ex.ocr_pages else "")
     elif ex.kind == "image":
         how += ", OCR"
+    elif ex.kind == "docx" and ex.ocr_regions:
+        how += f", {ex.ocr_regions} picture(s) OCR'd"
     return f"[redact-local {build()} | profile: {profile} | source: {how} | {len(fr.analysis.spans)} redaction(s)]\n\n"
 
 
@@ -557,6 +559,9 @@ def _summary(profile, results: list[FileResult], skipped, registry: Registry, bl
             "attachments_read": sum(fr.extracted.attachments for fr in ok),
             "attachments_failed": sum(fr.extracted.attachments_failed for fr in ok),
             "attachments_not_processed": sum(fr.extracted.attachments_skipped for fr in ok),
+            # Pictures inside Word files that couldn't be opened: their text is not in the output.
+            "pictures_unread": sum(fr.extracted.images_unread for fr in ok),
+            "pictures_unread_files": sum(1 for fr in ok if fr.extracted.images_unread),
         },
         "pages": {
             "pdf_pages": sum(fr.extracted.pages for fr in ok if fr.extracted.kind == "pdf"),

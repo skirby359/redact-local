@@ -152,6 +152,10 @@ def cmd_run(args) -> int:
     if f["attachments_failed"]:
         print(f"{_plural(f['attachments_failed'], 'file attached to a PDF', 'files attached to PDFs')} could not be "
               "read; see the Files table in the review sheet.")
+    if f.get("pictures_unread"):
+        print(f"{_plural(f['pictures_unread'], 'picture')} inside {_plural(f['pictures_unread_files'], 'Word file')} "
+              "could not be read (an old vector format, or damaged). Any text in them is not in the output; "
+              "the review sheet's Files table names the files.")
     if s.get("stale_outputs_not_removed"):
         print(f"WARNING: {_plural(s['stale_outputs_not_removed'], 'earlier output file')} could not be removed "
               "(locked or read-only). It may carry an older, less-redacted name. Close it and rerun "

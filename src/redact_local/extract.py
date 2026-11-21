@@ -11,7 +11,9 @@
   re-read with the East Slavic model if scripts/fetch_ocr_models.py installed it,
   and counted as unread Cyrillic (flagged for a manual check) if not.
 - TXT/MD: read as text. EML: headers and body; attachments are named, not opened.
-- DOCX: paragraphs, tables, headers and footers (python-docx, if installed).
+- DOCX: paragraphs, tables, headers and footers (python-docx, if installed). Pictures
+  placed in the file are OCR'd where they sit, so a screenshot pasted into a Word
+  file is read like one on a PDF page.
 
 Only text comes out. Images are never copied anywhere.
 """
@@ -23,6 +25,7 @@ from redact_local import netguard
 netguard.install()
 
 import email  # noqa: E402
+import hashlib  # noqa: E402
 import io  # noqa: E402
 import logging  # noqa: E402
 import os  # noqa: E402
@@ -49,6 +52,11 @@ REGION_MIN_SHARE = 0.10    # OCR embedded images covering >= 10% of a text page
 # 145 MP render, and the OCR model fails to allocate memory. Letter and legal pages at
 # 300 DPI fit under this, so ordinary documents render exactly as before.
 MAX_OCR_SIDE = 4200
+# Pictures in a Word file smaller than this are bullets, rules and spacers, not text.
+DOCX_PICTURE_MIN_SIDE = 12   # pixels
+DOCX_PICTURE_MIN_AREA = 1500
+MAX_DOCX_PICTURES = 500      # distinct pictures OCR'd per Word file
+VECTOR_PICTURE_DPI = 200     # a WMF sized at 72 DPI is rendered at this instead
 MAX_ATTACHMENT_DEPTH = 3   # a portfolio inside a portfolio inside a portfolio
 MAX_ATTACHMENTS = 1000     # per file on disk, all levels: nested copies can multiply from a few KB
 SNIFF_MAX_BYTES = 64 * 2**20   # an attached file with no usable extension is only unpacked to check its type below this
@@ -65,6 +73,7 @@ class Extracted:
     ocr_pages: int = 0
     ocr_regions: int = 0
     images_ocr: int = 0
+    images_unread: int = 0         # pictures in a DOCX that couldn't be opened: their text isn't in the output
     attachments: int = 0           # files attached to a PDF that were read
     attachments_skipped: int = 0   # not opened: an unsupported type, or an email's attachment
     attachments_failed: int = 0    # attached to a PDF but couldn't be read: the run is partial
@@ -294,22 +303,29 @@ def _pixmap_to_rgb(pix):
 
 # ── per type ───────────────────────────────────────────────────────────────
 
+def _ocr_frames(img) -> tuple[str, int]:
+    """OCR every frame of an open image (a multi-page TIFF, a GIF), up to 50."""
+    from PIL import ImageSequence
+
+    parts = []
+    frames = 0
+    for frame in ImageSequence.Iterator(img):
+        frames += 1
+        if frames > 50:
+            break
+        parts.append(ocr_array(_pil_to_rgb(frame)))
+    return "\n\n".join(p for p in parts if p), frames
+
+
 def _image(src: Path | bytes) -> Extracted:
-    from PIL import Image, ImageSequence, UnidentifiedImageError
+    from PIL import Image, UnidentifiedImageError
 
     try:
         img = Image.open(io.BytesIO(_read(src)))
     except (UnidentifiedImageError, OSError):
         raise SafeError("An image file could not be opened.") from None
-    parts = []
-    frames = 0
     with img:
-        for frame in ImageSequence.Iterator(img):
-            frames += 1
-            if frames > 50:
-                break
-            parts.append(ocr_array(_pil_to_rgb(frame)))
-    text = "\n\n".join(p for p in parts if p)
+        text, frames = _ocr_frames(img)
     # Marked like an OCR'd PDF page, so the OCR-only rules (form labels, misspelled names) apply.
     ex = Extracted(text="[OCR]\n" + text if text.strip() else "", kind="image", pages=frames, ocr_pages=frames,
                    images_ocr=1)
@@ -579,30 +595,132 @@ def _eml(src: Path | bytes) -> Extracted:
     return ex
 
 
+_DML_BLIP = "{http://schemas.openxmlformats.org/drawingml/2006/main}blip"
+_VML_IMAGEDATA = "{urn:schemas-microsoft-com:vml}imagedata"
+_REL_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+
+
+class _DocxPictures:
+    """OCR for the pictures placed in a Word file. Each distinct picture is read once."""
+
+    def __init__(self, ex: Extracted):
+        self.ex = ex
+        self.cache: dict[bytes, str] = {}          # picture bytes (hashed) -> its text
+        self.placed: set[tuple[int, str]] = set()  # (part, relationship id) already put in the text
+        self.linked = 0                            # linked to a file elsewhere, not stored in this one
+        self.over_limit = 0
+        self.read_count = 0
+
+    def under(self, element, part) -> list[str]:
+        """Marked text of the pictures under an XML element, in document order."""
+        out = []
+        here: set[bytes] = set()   # a drawing and its fallback copy are one picture
+        for el in element.iter(_DML_BLIP, _VML_IMAGEDATA):
+            rid = el.get(_REL_NS + "embed") or el.get(_REL_NS + "id")
+            if not rid:
+                if el.get(_REL_NS + "link"):
+                    self.linked += 1
+                continue
+            key, text = self.read(part, rid)
+            if text and key not in here:
+                here.add(key)
+                out.append("[text in embedded image]\n" + text)
+        return out
+
+    def read(self, part, rid: str) -> tuple[bytes, str]:
+        rel = part.rels.get(rid)
+        if rel is None:
+            return b"", ""
+        first = (id(part), rid) not in self.placed
+        self.placed.add((id(part), rid))
+        if rel.is_external:
+            self.linked += first
+            return b"", ""
+        blob = rel.target_part.blob
+        key = hashlib.sha256(blob).digest()
+        if key not in self.cache:
+            self.cache[key] = self._ocr(blob)
+        return key, self.cache[key]
+
+    def _ocr(self, blob: bytes) -> str:
+        from PIL import Image
+
+        try:
+            with Image.open(io.BytesIO(blob)) as img:
+                dpi = img.info.get("dpi")
+                if img.format == "WMF" and isinstance(dpi, (int, float)) and dpi < VECTOR_PICTURE_DPI:
+                    img.load(dpi=VECTOR_PICTURE_DPI)
+                width, height = img.size
+                if min(width, height) < DOCX_PICTURE_MIN_SIDE or width * height < DOCX_PICTURE_MIN_AREA:
+                    return ""
+                if self.read_count >= MAX_DOCX_PICTURES:
+                    self.over_limit += 1
+                    return ""
+                self.read_count += 1
+                text, _frames = _ocr_frames(img)
+        except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+            # An old vector picture with no renderer here (EMF and WMF outside Windows), a damaged
+            # picture, or one too large to open. OCR engine errors are not caught: the file fails.
+            log.exception("a picture in a DOCX could not be opened")
+            self.ex.images_unread += 1
+            return ""
+        text = text.strip()
+        if text:
+            self.ex.ocr_regions += 1
+        return text
+
+
 def _docx(src: Path | bytes) -> Extracted:
     try:
         import docx
+        from docx.opc.constants import RELATIONSHIP_TYPE as RT
     except ImportError:
         raise SafeError("python-docx is not installed; DOCX files are skipped.") from None
     try:
         d = docx.Document(io.BytesIO(_read(src)))
     except Exception:
         raise SafeError("A DOCX file could not be opened.") from None
-    parts = []
+    ex = Extracted(text="", kind="docx")
+    pictures = _DocxPictures(ex)
+    parts: list[str] = []
+    edge_parts = {}   # header and footer parts, each with its own pictures
+
+    def paragraph(para, part, keep_blank: bool) -> None:
+        if keep_blank or para.text.strip():
+            parts.append(para.text)
+        parts.extend(pictures.under(para._p, part))
+
     for section in d.sections:
+        edge_parts[id(section.header.part)] = section.header.part
         for para in section.header.paragraphs:
-            if para.text.strip():
-                parts.append(para.text)
-    parts.extend(p.text for p in d.paragraphs)
+            paragraph(para, section.header.part, keep_blank=False)
+    for para in d.paragraphs:
+        paragraph(para, d.part, keep_blank=True)
     for table in d.tables:
         for row in table.rows:
             parts.append(" | ".join(cell.text for cell in row.cells))
+            parts.extend(pictures.under(row._tr, d.part))
     for section in d.sections:
+        edge_parts[id(section.footer.part)] = section.footer.part
         for para in section.footer.paragraphs:
-            if para.text.strip():
-                parts.append(para.text)
-    ex = Extracted(text="\n".join(parts), kind="docx")
+            paragraph(para, section.footer.part, keep_blank=False)
+    # Pictures the passes above don't reach (in a table inside a header, say) go at the end.
+    for part in (d.part, *edge_parts.values()):
+        for rid, rel in part.rels.items():
+            if rel.reltype == RT.IMAGE and (id(part), rid) not in pictures.placed:
+                _key, text = pictures.read(part, rid)
+                if text:
+                    parts.append("[text in embedded image]\n" + text)
+    ex.text = "\n".join(parts)
     ex.notes.append("DOCX: footnotes, comments and text boxes are not extracted.")
+    if ex.images_unread:
+        ex.notes.append(
+            f"{ex.images_unread} picture(s) in this file could not be read (an old vector format such as EMF or "
+            "WMF, a damaged picture, or one too large). Any text in them is not in the output: check this file by hand.")
+    if pictures.linked:
+        ex.notes.append(f"{pictures.linked} picture(s) are linked, not stored in the file, and were not read.")
+    if pictures.over_limit:
+        ex.notes.append(f"{pictures.over_limit} picture(s) past the first {MAX_DOCX_PICTURES} were not read.")
     return ex
 
 
