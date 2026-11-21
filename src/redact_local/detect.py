@@ -520,6 +520,8 @@ class Engine:
             for hit in m.regex.finditer(text):
                 if hit.end() <= hit.start():
                     continue
+                if m.accept and not m.accept(text, hit.start(), hit.end()):
+                    continue
                 entry = m.entry
                 if m.kind == "name":
                     cat, prio = "NAME", P_NAMES

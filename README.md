@@ -274,9 +274,21 @@ photographed forms defeat exact matching:
   match, so "Grand" is never a misreading of "Grant".
 - Anywhere, a multi-word `names.txt` name run into the next word ("ToJaneExample") is
   matched at the lowercase-to-capital break.
+- Anywhere, a one-word `names.txt` name (a first name or surname alone, three letters or
+  more, capitalized) is matched inside a run-together word where the word was plainly
+  several words: at a lowercase-to-capital break with a capital, digit or the end after it
+  ("JaneWorkCell", "ManagerForJane"), before a possessive ("Jane'scar"), or before a
+  short word such as "and" or "with" when the rest also reads as ordinary words and there
+  is another capital in the word or a break before the name ("PatandJane", "askJaneat").
+  Text read from phone screenshots loses its spaces this way. Not matched: a word that
+  merely contains the name ("Patrick" for Pat, "Janeville"), a name after a prefix
+  ("McDonald" for Donald), a real word ("Markdown" for Mark), and all-capitals runs.
+  **A name that isn't in `names.txt` is not found this way**, and the language model rarely
+  finds one inside a run-together word either: check screenshots by eye.
 
 Street addresses also match with a lowercase street type ("1234 N Example lane") after a
-capitalized street name.
+capitalized street name, and run together with capitalized street words
+("1234NExampleDr", "Home1234ExampleLn"), which `check` reports as an identifier shape too.
 
 **Cyrillic text** (Russian, Ukrainian, Belarusian). The English model can't read it, so
 names are found by capitalization, which in these languages marks proper nouns:

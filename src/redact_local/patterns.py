@@ -77,6 +77,11 @@ ADDRESS_RE = re.compile(
     rf"(?:(?:{_STREET_WORD}){{0,4}}?{_SUFFIX}|(?:{_STREET_WORD}){{1,4}}?{_SUFFIX_ANY_CASE})"
     rf"(?:\s+{_DIR}(?![A-Za-z]))?{_UNIT}?"
 )
+# OCR of a phone screenshot can run an address together, sometimes into the word before
+# it: "1234NExampleDr", "Home1234ExampleLn>". Capitalized street words and suffix only.
+GLUED_ADDRESS_RE = re.compile(
+    rf"(?<!\d)\d{{2,6}}(?:NE|NW|SE|SW|[NSEW])?(?:[A-Z][a-z]+){{1,3}}?(?:{_SUFFIX_ALTS})(?![a-z])"
+)
 PO_BOX_RE = re.compile(r"(?i)\bP\.?\s?O\.?\s?Box\s+\d+\b")
 _COURT_WORDS = {"superior", "district", "supreme", "municipal", "appeals", "bankruptcy", "circuit", "county", "juvenile", "tax"}
 
@@ -95,6 +100,8 @@ def addresses(text: str) -> Iterator[tuple[int, int, str, str]]:
         if len(words) >= 2 and words[-1].rstrip(".").lower() in {"court", "ct"} and words[-2].lower() in _COURT_WORDS:
             continue
         yield m.start(), m.end(), "ADDRESS", "regex:street-address"
+    for m in GLUED_ADDRESS_RE.finditer(text):
+        yield m.start(), m.end(), "ADDRESS", "regex:street-address (run together)"
     for m in PO_BOX_RE.finditer(text):
         yield m.start(), m.end(), "ADDRESS", "regex:po-box"
     for m in ZIP4_RE.finditer(text):

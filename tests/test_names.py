@@ -336,3 +336,28 @@ def test_suggest_flag_adds_only_people_not_listed_and_keeps_the_users_lines(matt
     assert f"# {OTHER} =>" in body
     assert "# Quentin Fakerton" not in body and "# Marisol Testwell" not in body   # already listed
     assert run(matter, suggest_names=True).names_suggested == 0
+
+
+def test_one_word_names_inside_run_together_words():
+    # OCR of a phone screenshot drops spaces. A one-word name is taken inside a longer word
+    # only where capitals, a possessive or a short word after it show the words were run together.
+    ordinary = {"work", "cell", "car", "and", "to", "on", "at", "ask", "desk", "manager", "for",
+                "markdown", "rick", "on", "son", "wrote", "the", "grace", "fully", "gracefully", "witness"}
+
+    def ok(text: str, name: str) -> bool:
+        a = text.index(name)
+        return names.glued_ok(text, a, a + len(name), ordinary)
+
+    assert ok("x>JaneWorkCell1234>", "Jane")
+    assert ok("ManagerForJane)", "Jane")
+    assert ok("PatandJane'scartoworkon", "Pat") and ok("PatandJane'scartoworkon", "Jane")
+    assert ok("askJaneatAcmeDesk", "Jane")
+    # A whole word is the ordinary matcher's job, not this one's.
+    for text in ("Jane wrote", "the Janes", "Jane's"):
+        assert not ok(text, "Jane"), text
+    # Names and words that merely contain the name.
+    assert not ok("McDonald", "Donald")
+    assert not ok("Patrick", "Pat") and not ok("PatrickSmith", "Pat")
+    assert not ok("Markdown", "Mark") and not ok("MarkdownFile", "Mark")
+    assert not ok("Janeville", "Jane") and not ok("Timon", "Tim")
+    assert not ok("Gracefully", "Grace") and ok("WitnessForGraceSmith", "Grace")

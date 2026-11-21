@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -713,6 +714,8 @@ class Matcher:
     variant: str
     alias: str = ""
     index: int = 1  # 1-based position among this entry's aliases of the same kind
+    # An extra test a regex hit must pass, given (text, start, end). None: every hit counts.
+    accept: Callable[[str, int, int], bool] | None = None
 
 
 _SEP = r"[\s_.\-]*"  # "Jane Example", "jane_example", "jane.example", "JaneExample"
@@ -762,6 +765,75 @@ def _bounded(body: str, glued: bool = False) -> str:
     # checks, so "Donald" alone never matches inside "McDonald": one-word names don't use this.)
     return (rf"(?:(?<![^\W\d_])|(?-i:(?<=[a-z])(?=[A-Z]))){body}s?"
             rf"(?:(?![^\W\d_])|(?-i:(?<=[a-z])(?=[A-Z])))")
+
+
+# ── One-word names inside run-together words ───────────────────────────────
+# OCR of a phone screenshot drops spaces: "JaneWorkCell", "PatandJane'scar",
+# "askJaneatAcme". ``_bounded`` won't find a one-word name in those, on purpose:
+# "Donald" must not match inside "McDonald", nor "Pat" inside "Patrick". ``glued_ok``
+# takes only the cases where the capitals, a possessive or the words after the name show
+# that separate words were run together.
+
+# Short words that follow a name when the spaces are gone.
+_GLUE_WORDS = frozenset("""a an and are as at be but by can did do for from had has he her his i if in is it me my no not
+    of on or our said says she so the to up us was we will with you your""".split())
+_APOSTROPHES = "'’"
+
+
+def _glue_segments(run: str, ordinary: set[str], first_is_glue: bool) -> bool:
+    """True if ``run`` (lowercase letters) splits wholly into ordinary words. Words under
+    three letters must be glue words, so "et" and "ing" don't count."""
+    n = len(run)
+    if not n:
+        return True
+    reach = [False] * (n + 1)
+    reach[0] = True
+    for i in range(n):
+        if not reach[i]:
+            continue
+        for j in range(i + 1, min(n, i + 20) + 1):
+            w = run[i:j]
+            if w in _GLUE_WORDS or (len(w) >= 3 and w in ordinary and not (i == 0 and first_is_glue)):
+                reach[j] = True
+    return reach[n]
+
+
+def glued_ok(text: str, start: int, end: int, ordinary: set[str]) -> bool:
+    """Whether a capitalized one-word name at text[start:end] sits inside a run-together
+    word in a way that marks it as a separate word. Hits with a normal word boundary on both
+    sides are refused here: the ordinary matcher has those."""
+    n = len(text)
+    s = start
+    while s > 0 and text[s - 1].isalpha():
+        s -= 1
+    e = end
+    while e < n and (text[e].isalpha() or (text[e] in _APOSTROPHES and e + 1 < n and text[e + 1].isalpha())):
+        e += 1
+    left, rest = text[s:start], text[end:e]
+    possessive = rest[:2] in ("'s", "’s")
+    if possessive:
+        rest = rest[2:]
+    if not left and (not rest or rest == "s"):
+        return False                                   # an ordinary whole-word hit
+    token = "".join(c for c in text[s:e] if c.isalpha())
+    if token.lower() in ordinary:
+        return False                                   # "Markdown", "Jackpot": one real word
+    if left and left[:1].isupper() and left[1:].islower() and left.lower() in _NAME_PREFIXES:
+        return False                                   # McDonald, DeShawn, FitzGerald
+    if left and not left[-1].islower():
+        return False                                   # "ABCJane": no lowercase-to-capital break
+    if not rest or rest[0].isupper():
+        return True                                    # "JaneWorkCell", "ManagerForJane"
+    # Lowercase letters follow the name ("Janeand", "Jane'scar"). That is a run-together
+    # word only with more evidence: another capital in the word or a break before the name,
+    # and then either a possessive or a short glue word straight after ("and", "with").
+    if not (left or sum(c.isupper() for c in token) >= 2):
+        return False
+    run = "".join(c for c in rest[: len(rest) - len(rest.lstrip("abcdefghijklmnopqrstuvwxyz'’"))] if c.isalpha())
+    hump = (text[start:end] + run).lower()
+    if hump in ordinary:
+        return False
+    return _glue_segments(run, ordinary, first_is_glue=not possessive)
 
 
 def _name_variants(name: str, wanted: list[str]) -> list[tuple[str, str, str | None]]:
@@ -842,6 +914,26 @@ def build_matchers(nf: NamesFile, variants: list[str], on_keep_list, ordinary: s
                             forms = {bare, bare[:1].upper() + bare[1:], bare[:1].upper() + bare[1:].lower(), bare.upper()}
                             alt = "|".join(re.escape(f) for f in sorted(forms))
                             matchers.append(Matcher(re.compile(_bounded(f"(?:{alt})")), entry, "name", label))
-                            continue
-                    matchers.append(Matcher(re.compile(_bounded(body, glued=word is None), re.I), entry, "name", label))
+                        else:
+                            matchers.append(Matcher(re.compile(_bounded(body), re.I), entry, "name", label))
+                        glued = _glued_matcher(bare, entry, label, on_keep_list, ordinary)
+                        if glued:
+                            matchers.append(glued)
+                        continue
+                    matchers.append(Matcher(re.compile(_bounded(body, glued=True), re.I), entry, "name", label))
     return matchers
+
+
+def _glued_matcher(bare: str, entry: NameEntry, label: str, on_keep_list, ordinary: set[str]) -> Matcher | None:
+    """A matcher for a one-word name inside a run-together word (see ``glued_ok``), or None
+    for a word too short to look for that way. A name that is also an ordinary word ("Mark",
+    "Grace") is included: ``glued_ok`` only takes it where the word was plainly run together."""
+    if len(bare) < 3 or not bare.isalpha() or on_keep_list(bare):
+        return None
+    forms = {bare[:1].upper() + bare[1:].lower()}
+    if bare[:1].isupper():
+        forms.add(bare)                                # "McDonald" as written
+    alt = "|".join(re.escape(f) for f in sorted(forms))
+    rx = re.compile(rf"(?:(?<![^\W\d_])|(?<=[a-z]))(?:{alt})")
+    return Matcher(rx, entry, "name", f"{label}, run together",
+                   accept=lambda text, a, b: glued_ok(text, a, b, ordinary))

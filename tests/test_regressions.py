@@ -333,3 +333,35 @@ def test_names_txt_quote_marks_are_dropped_but_inner_apostrophes_stay(tmp_path):
     assert [a.text for a in nf.entries[0].aliases] == ["Fakerton, Quentin", "Quentin Fakerton", "Q. Fakerton"]
     assert [a.text for a in nf.entries[1].aliases] == ["Marisol D'Testwell"]
     assert [(a.text, a.kind) for a in nf.entries[2].aliases] == [("qfakerton@example.com", "email")]
+
+
+def test_run_together_names_and_addresses_are_redacted(matter):
+    """A screenshot's contact line and messages, read with the spaces missing."""
+    # A name that is also an ordinary word is still taken where the word was plainly run together.
+    with (matter / "_redact" / "names.txt").open("a", encoding="utf-8") as fh:
+        fh.write("Grace Fakename => WITNESS\n")
+    (matter / "shot.txt").write_text(
+        "Staff>MarisolWorkCell1234NFakewoodDr>\n"
+        "WitnessForGraceZorbleflax) replied\n"
+        "QuentinandMarisol'scartoworkon today\n"
+        "ManagerForQuentin) sent this\n"
+        "Please askMarisolatZorbleflaxDesk\n"
+        "Meet at 77FakewoodLn tomorrow\n", encoding="utf-8")
+    run(matter)
+    out = outputs(matter)["shot.txt.txt"]
+    assert "Marisol" not in out and "Quentin" not in out
+    assert "[MANAGER]WorkCell" in out and "[CLIENT]and[MANAGER]'scartoworkon" in out
+    assert "ManagerFor[CLIENT])" in out and "ask[MANAGER]atZorbleflaxDesk" in out
+    assert "WitnessFor[WITNESS]Zorbleflax)" in out
+    assert "Fakewood" not in out and out.count("[ADDRESS") == 2
+
+
+def test_run_together_address_pattern_leaves_other_numbers_alone():
+    from redact_local import patterns
+
+    def found(text: str) -> list[str]:
+        return [text[a:b] for a, b, _cat, _how in patterns.addresses(text)]
+
+    assert found("Home1234NFakewoodDr>") == ["1234NFakewoodDr"]
+    assert found("at 77FakewoodLn now") == ["77FakewoodLn"]
+    assert found("Room1234, 2024AnnualReport and a 24HourPlan") == []
