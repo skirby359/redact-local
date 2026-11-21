@@ -140,6 +140,21 @@ def test_form_labels_and_code_are_not_suggested_but_real_names_are():
     assert names.clean_suggestion("IsChecked Trigger") == "IsChecked Trigger"
 
 
+def test_a_form_label_swept_into_a_name_is_left_off_the_suggestion(tmp_path):
+    # On a form the model can read a name and the label beside it as one name.
+    assert names.clean_suggestion("Jane Example Address") == "Jane Example"
+    assert names.clean_suggestion("Name: Jane Example") == "Jane Example"
+    assert names.clean_suggestion("Customer Jane Example Phone") == "Jane Example"
+    assert names.clean_suggestion("Jr. Address") == ""          # what is left is not a person
+    assert names.clean_suggestion("Address") == ""
+    # So a person already on a line is not suggested again with the label attached.
+    p = tmp_path / "names.txt"
+    names.write_template(p)
+    assert names.append_suggestions(p, [names.Suggestion("Jane Example", "PERSON-1", 3, 2)], "client") == 1
+    swept = names.Suggestion(names.clean_suggestion("Jane Example Address"), "PERSON-2", 1, 1)
+    assert names.append_suggestions(p, [swept], "client") == 0
+
+
 def test_a_run_suggests_people_but_not_labels_code_or_network_terms(tmp_path):
     m = tmp_path / "Matter 009"
     m.mkdir()

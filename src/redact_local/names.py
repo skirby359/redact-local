@@ -316,9 +316,12 @@ def clean_suggestion(value: str, ordinary: set[str] = frozenset()) -> str:
     """A detected value made safe to put on a names.txt line ("" if it can't be, or if it
     is plainly not a person: a form label, or code). ``ordinary`` is the English word list.
 
-    Only suggestions are filtered. A value dropped here is still redacted in the output.
+    Only suggestions are filtered. A value dropped or shortened here is still redacted in the
+    output as it was found.
     """
     v = " ".join(re.sub(r"=>|[|#]", " ", value).split()).lstrip("@＠").strip(" ,;:.")
+    # A form label the model swept into the name ("Jane Example Address") is not part of it.
+    v = _strip_label_words(v).strip(" ,;:.")
     if not re.search(r"[^\W\d_]{2}", v) or _EMAIL.match(v) or _HANDLE.match(v):
         return ""
     toks = v.split()
