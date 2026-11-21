@@ -162,6 +162,8 @@ def cmd_run(args) -> int:
     print(f"Output folder: {result.out_dir}")
     print(f"Review sheet:  {result.review}")
     print("  The review sheet contains the original values. Open it yourself; Claude must not read it.")
+    if result.drafts_dir:
+        print(f"Drafts folder: {result.drafts_dir} (not read as input)")
     print(f'Before anyone reads the output: redact-local check "{result.matter}"')
     if result.legacy_out:
         print(f"Older output folder (before 0.2.0), no longer updated: {result.legacy_out}")

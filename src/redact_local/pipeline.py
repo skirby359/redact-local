@@ -8,6 +8,9 @@ Layout, for a matter folder ``X``:
     X\redacted\           one .txt per source file, names redacted too, plus
                           _summary.json (counts only). Claude reads this after
                           the user has checked review.html. Never read as input.
+    X\_drafts\            optional: work product written with placeholders, and the
+                          restored copies made from it. Never read as input, so a
+                          draft is not mistaken for one of the matter's documents.
 
 Before 0.2.0 the output went to a sibling folder, ``X - redacted``. A run leaves
 that folder alone and reports it, so the user can delete it.
@@ -41,6 +44,7 @@ from redact_local.textnorm import normalize_text  # noqa: E402
 PRIVATE = "_redact"
 OUT_NAME = "redacted"          # <matter>\redacted\, next to <matter>\_redact\
 LEGACY_SUFFIX = " - redacted"  # before 0.2.0: <matter> - redacted\, beside the matter
+DRAFTS = "_drafts"             # <matter>\_drafts\: drafts and their restored copies, never input
 SKIP_FILES = {"desktop.ini", "thumbs.db", ".ds_store"}
 
 log = logging.getLogger("redact_local.run")
@@ -74,6 +78,7 @@ class RunResult:
     names_suggested: int = 0          # people added to names.txt, commented out
     names_suggest_failed: bool = False
     legacy_out: Path | None = None    # an older "<matter> - redacted" folder, left alone
+    drafts_dir: Path | None = None    # <matter>\_drafts, when present: not read as input
 
 
 def is_output_dir(p: Path) -> bool:
@@ -131,6 +136,12 @@ def matter_paths(path: str | os.PathLike) -> tuple[Path, Path | None]:
                 "Point at the original matter folder instead."
             )
     matter = next((d for d in (start, *start.parents) if (d / PRIVATE).is_dir()), start)
+    drafts = matter / DRAFTS
+    if start == drafts or drafts in start.parents:
+        raise SafeError(
+            "That path is inside the matter's drafts folder, which is never read as input. "
+            "Point at the original matter folder instead."
+        )
     return matter, (None if p == matter else p)
 
 
@@ -141,14 +152,15 @@ def _in_scope(source: str, scope_rel: Path | None) -> bool:
     return src == scope_rel or scope_rel in src.parents
 
 
-def _walk(root: Path, out_dir: Path) -> tuple[list[Path], list[Path]]:
+def _walk(root: Path, out_dir: Path, drafts_dir: Path | None = None) -> tuple[list[Path], list[Path]]:
     from redact_local.extract import SUPPORTED
 
     files, skipped = [], []
     for here, dirs, fnames in os.walk(root):
         dirs[:] = sorted(
             d for d in dirs
-            if d != PRIVATE and not d.endswith(LEGACY_SUFFIX) and not d.startswith(".") and Path(here, d) != out_dir
+            if d != PRIVATE and not d.endswith(LEGACY_SUFFIX) and not d.startswith(".")
+            and Path(here, d) not in (out_dir, drafts_dir)
         )
         for fn in sorted(fnames):
             if fn.startswith(("~$", ".")) or fn.lower() in SKIP_FILES:
@@ -320,6 +332,8 @@ def run(
         result = _run(matter, scope, private, out_dir, log_path, profile_name, config, suggest_names)
         legacy = legacy_out_dir(matter)
         result.legacy_out = legacy if legacy.is_dir() else None
+        drafts = matter / DRAFTS
+        result.drafts_dir = drafts if drafts.is_dir() else None
         return result
     finally:
         logging.getLogger("redact_local").removeHandler(handler)
@@ -359,7 +373,7 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
             raise SafeError("Unsupported file type.")
         files, skipped = [scope], []
     else:
-        files, skipped = _walk(scope or matter, out_dir)
+        files, skipped = _walk(scope or matter, out_dir, matter / DRAFTS)
 
     # Pass 1: extract and detect.
     results: list[FileResult] = []

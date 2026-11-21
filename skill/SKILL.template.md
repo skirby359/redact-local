@@ -22,8 +22,9 @@ Follow them exactly.
    `review.html`, `manifest.json`, `run.log`, `check.txt`, `check.json` and the court
    copies in `_redact\court\`. Don't `ls` the input folder either:
    file names can contain names. Don't run a recursive search from any folder that
-   contains it. **The one exception is the output folder, `<folder>\redacted\`** (rule 4).
-   Go to it by its full path, as the CLI prints it; never list the input folder to find
+   contains it. **There are two exceptions: the output folder, `<folder>\redacted\`**
+   (rule 4), **and the drafts folder, `<folder>\_drafts\`** (rule 5).
+   Go to each by its full path; never list the input folder to find
    it, and keep any search inside it.
 2. **Run the CLI and report only what it prints**: counts and paths.
 3. **Tell the user to open `review.html` themselves** and check it. Never open it.
@@ -33,9 +34,13 @@ Follow them exactly.
    folder:" path the CLI printed. Matters run before 0.2.0 have an older copy beside the
    folder, `<folder> - redacted\`. When the CLI reports one, tell the user they can delete
    it, and don't read it: it's no longer updated.
-5. **Write drafts with the placeholders** (`[CLIENT]`, `[PERSON-2]`, `[EMAIL-1]`...).
-   Use `restore` to make the real-name version, and **never open the restored file**
-   (`* - restored.*`, `* - court copy.*`, or anything in `_redact\restored\`).
+5. **Write drafts with the placeholders** (`[CLIENT]`, `[PERSON-2]`, `[EMAIL-1]`...),
+   **and save them in `<folder>\_drafts\`.** That folder is for work product: memos,
+   letters, pleadings, research. A run never reads it as input. You may list it and read
+   what you wrote there. Use `restore` to make the real-name version, which lands beside
+   the draft, and **never open a restored file** (`* - restored.*`, `* - court copy.*`,
+   or anything in `_redact\restored\`). If `_drafts` holds a file you didn't write and
+   that isn't one of those copies, don't open it: ask the user what it is.
 6. **If the user starts typing real names into chat** to add to the list, suggest they
    edit `<folder>\_redact\names.txt` directly instead, so the names stay off the model.
    To fix a miss yourself, use `adopt` with a `check` finding id, or `roles`: both copy
@@ -152,8 +157,10 @@ IDs). Choosing the looser profile is the user's call. Ask; don't pick it yoursel
    - If you find a name or identifier while reading, it has already reached the model:
      say so at once (file, line, which fields), then fix it yourself with `check` +
      `adopt` (or `roles`) rather than handing the user instructions, and rerun.
-7. **Draft** with placeholders. Save the draft outside the input folder: a draft inside
-   it would be read as a document on the next run.
+7. **Draft** with placeholders. Save the draft in `<folder>\_drafts\` (create it if it
+   isn't there). Only that exact folder, at the top of the matter, is skipped: a draft
+   saved anywhere else inside the matter would be read as a document on the next run.
+   When the folder exists, `run` prints "Drafts folder: ... (not read as input)".
 8. **Restore**: run `restore`, relay the counts and output path, and tell the user the
    restored file is theirs to open. For filing: `restore --court` for drafts, `exhibit`
    for original documents.

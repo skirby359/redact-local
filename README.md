@@ -122,6 +122,7 @@ For a matter folder `X`:
 | `X\_redact\court\` | court copies of original documents made by `exhibit` (names stay) | you |
 | `X\_redact\restored\` | restored copies of drafts that sat in the output folder | you |
 | `X\redacted\` | one `.txt` per source file, plus `_summary.json` (counts only) | Claude, after you've reviewed |
+| `X\_drafts\` | optional: drafts written with placeholders, and the restored copies made from them. A run never reads this folder as input | Claude (the drafts); you (the `- restored` and `- court copy` files) |
 
 Output file names are redacted too (`Jane_Example notice.pdf` → `[CLIENT] notice.pdf.txt`),
 including subfolder names. Only text is written: images are never copied. A run never

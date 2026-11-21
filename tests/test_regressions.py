@@ -235,6 +235,28 @@ def test_subfolder_run_uses_the_matter(matter):
     assert "[CLIENT]" in b and "[PERSON-1]" in b
 
 
+def test_drafts_folder_is_never_input(matter):
+    """<matter>\\_drafts holds work product and restored copies; a run must not read it."""
+    (matter / "top.txt").write_text(f"About {OTHER}.", encoding="utf-8")
+    drafts = matter / "_drafts"
+    (drafts / "authorities").mkdir(parents=True)
+    (drafts / "memo.md").write_text("Draft about [CLIENT].", encoding="utf-8")
+    (drafts / "memo - restored.md").write_text(f"Draft about {CLIENT}.", encoding="utf-8")
+    (drafts / "authorities" / "case.txt").write_text("Quentin Fakerton v. Marisol Testwell.", encoding="utf-8")
+    result = run(matter)
+    assert result.drafts_dir == drafts
+    assert result.summary["files"]["processed"] == 1 and result.summary["files"]["skipped"] == 0
+    assert list(outputs(matter)) == ["top.txt.txt"]
+    # a folder of the same name deeper in the matter is the client's, and is still read
+    inner = matter / "letters" / "_drafts"
+    inner.mkdir(parents=True)
+    (inner / "unsent.txt").write_text(f"From {CLIENT}.", encoding="utf-8")
+    assert run(matter).summary["files"]["processed"] == 2
+    for target in (drafts, drafts / "memo.md"):
+        with pytest.raises(SafeError):
+            run(matter, target=target)
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="read-only files can be deleted on POSIX")
 def test_locked_stale_output_is_reported_not_fatal(matter):
     (matter / "Ophelia Nonperson memo.txt").write_text("Body.", encoding="utf-8")
