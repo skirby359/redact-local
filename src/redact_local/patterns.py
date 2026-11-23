@@ -168,9 +168,36 @@ WA_DL_RE = re.compile(r"\bWDL[A-Z0-9]{9}\b")
 EMAIL_RE = re.compile(r"(?<![\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![\w-])")
 
 
+# An address written with spaces it doesn't have ("jane @ example. com"), as a mail
+# client's preview line or OCR can leave it. Only before a common lowercase ending, so
+# "see you @ noon. We left" is not one.
+_SP = r"[ \t]{0,3}"
+_SPACED_ENDINGS = "com|net|org|edu|gov|mil|law|info|biz|us"
+SPACED_EMAIL_RE = re.compile(
+    rf"(?<![\w.+-])[A-Za-z0-9._%+-]+{_SP}@{_SP}(?P<domain>[A-Za-z0-9-]+(?:{_SP}\.{_SP}[A-Za-z0-9-]+)*?"
+    rf"{_SP}\.{_SP}(?:{_SPACED_ENDINGS}))(?![\w-])"
+)
+# The start of an address that the edge of a picture or page cut off: "jane.example@exa"
+# or "jane.example@" at the end of a line, and "<jane.exa" where the angle bracket never
+# closes.
+CUT_EMAIL_RE = re.compile(r"(?m)(?<![\w.+-])[A-Za-z0-9._%+-]{2,}@[A-Za-z0-9.-]*(?=[ \t]*$)")
+CUT_BRACKET_RE = re.compile(r"(?m)(?<=<)(?=[0-9._%+-]*[A-Za-z])[A-Za-z0-9._%+-]{4,}(?=[ \t]*$)")
+
+
 def emails(text: str) -> Iterator[tuple[int, int, str, str]]:
     for m in EMAIL_RE.finditer(text):
         yield m.start(), m.end(), "EMAIL", "regex:email"
+    for m in SPACED_EMAIL_RE.finditer(text):
+        if any(c in " \t" for c in m.group(0)):
+            yield m.start(), m.end(), "EMAIL", "regex:email (spaced out)"
+            # If a names.txt handle takes the part before the "@", the whole address loses
+            # to it: the rest is offered on its own so it doesn't stay in.
+            yield m.start("domain"), m.end("domain"), "EMAIL", "regex:email (spaced out, after the @)"
+    for m in CUT_EMAIL_RE.finditer(text):
+        if not EMAIL_RE.match(text, m.start()):   # a whole address is the plain detector's
+            yield m.start(), m.end(), "EMAIL", "regex:email (cut off)"
+    for m in CUT_BRACKET_RE.finditer(text):
+        yield m.start(), m.end(), "EMAIL", "regex:email (cut off)"
 
 
 def phones(text: str) -> Iterator[tuple[int, int, str, str]]:

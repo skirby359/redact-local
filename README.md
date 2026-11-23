@@ -290,6 +290,19 @@ Street addresses also match with a lowercase street type ("1234 N Example lane")
 capitalized street name, and run together with capitalized street words
 ("1234NExampleDr", "Home1234ExampleLn"), which `check` reports as an identifier shape too.
 
+Email addresses are also matched in two damaged forms:
+
+- written with spaces they don't have ("jane @ example. com"), as a mail client's preview
+  line or OCR can leave them. Only before a common lowercase ending (com, net, org, edu,
+  gov, mil, law, info, biz, us), so "see you @ noon. We left" is not one;
+- cut off by the edge of a picture or page: "jane.example@exa" or "jane.example@" at the
+  end of a line, and "<jane.exa" at the end of a line, where the angle bracket never
+  closes.
+
+A cut-off address gets its own `[EMAIL-n]`: the tool doesn't know which whole address it
+was. **An address cut off anywhere else, or spaced out inside its words ("ja ne @"), is
+not found**: check screenshots of email by eye.
+
 **Cyrillic text** (Russian, Ukrainian, Belarusian). The English model can't read it, so
 names are found by capitalization, which in these languages marks proper nouns:
 

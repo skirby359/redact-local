@@ -9,7 +9,9 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import CLIENT, CLIENT_EMAIL, CONFIG, NAMES_TXT, OTHER, assert_no_secrets, cli, out_dir, outputs, run
+from conftest import (
+    CLIENT, CLIENT_EMAIL, CLIENT_HANDLE, CONFIG, NAMES_TXT, OTHER, assert_no_secrets, cli, out_dir, outputs, run,
+)
 
 from redact_local import detect, restore
 from redact_local.errors import SafeError
@@ -213,6 +215,42 @@ def test_emails_at_private_domains(matter):
     run(matter)
     out = _only_output(matter)
     assert "ophelia" not in out and "ops@" not in out
+
+
+def test_emails_written_with_spaces_or_cut_off(matter):
+    """A preview line that spaces an address out, and a picture whose edge cuts one off."""
+    (matter / "a.txt").write_text(
+        "To: Billing Desk <ophelia.q @ zorbleflax-mail. com> about the lease\n"
+        "From: Front Office <ophelia.q88@zorb\n"
+        "Cc: Records <OQ4410@\n"
+        "Bcc: Records <ophelia.q8\n"
+        "Lunch is @ noon. We leave at one, and 3 <4 holds.\n"
+        # The part before the "@" is a names.txt handle: the rest must not stay in.
+        f"Reply-To: <{CLIENT_HANDLE} @ zorbleflax-desk. org>\n", encoding="utf-8")
+    run(matter)
+    out = _only_output(matter)
+    assert "ophelia" not in out and "OQ4410" not in out and "zorb" not in out
+    assert CLIENT_HANDLE not in out and "<[CLIENT-HANDLE] @ [EMAIL-" in out
+    assert out.count("[EMAIL-") == 5
+    assert "@ noon. We leave" in out and "3 <4 holds" in out
+
+
+def test_spaced_and_cut_off_address_patterns_leave_other_text_alone():
+    from redact_local import patterns
+
+    def found(text: str) -> list[tuple[str, str]]:
+        return [(text[a:b], how) for a, b, _cat, how in patterns.emails(text)]
+
+    whole = ("ophelia@zorbleflax.test", "regex:email")
+    assert found("mail ophelia@zorbleflax.test now") == [whole]
+    assert found("it ends with ophelia@zorbleflax.test.\n") == [whole]
+    assert found("write ophelia @ zorbleflax. org today") == [
+        ("ophelia @ zorbleflax. org", "regex:email (spaced out)"),
+        ("zorbleflax. org", "regex:email (spaced out, after the @)"),
+    ]
+    assert found("Cc: <ophelia.q@\nnext line") == [("ophelia.q@", "regex:email (cut off)")]
+    assert found("Cc: <ophelia.q\nnext line") == [("ophelia.q", "regex:email (cut off)")]
+    assert found("see you @ noon. We left\na <b\nless than <5000\n") == []
 
 
 # ── pipeline ───────────────────────────────────────────────────────────────
