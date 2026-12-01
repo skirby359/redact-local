@@ -71,6 +71,8 @@ _IRREGULAR_PLURALS = {"children": "child", "women": "woman", "men": "man", "peop
 _OCR_MARK = re.compile(r"^\[OCR\]\n", re.M)
 _WORD = re.compile(r"[^\W\d_]+")
 _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])")
+# A word in capitals, three letters or more ("EXAMPLE", "O'BRIEN"): not "WA", "LLC" is fine.
+_CAPS_WORD = re.compile(r"(?<![^\W_])[A-Z][A-Z'’-]*[A-Z](?![^\W_])(?<=[A-Z'’-]{3})")
 
 # First names that are also ordinary English words. The model often reads them as the word
 # ("Will" the verb, "Hope" the noun), and "Possible misses" skips ordinary words, so a lone
@@ -568,6 +570,9 @@ class Engine:
                         candidates.append(Span(a, b, cat, detector, ident_for(cat, text[a:b]), priority=prio))
                     continue
                 candidates.append(Span(start, end, cat, detector, ident_for(cat, text[start:end]), priority=prio))
+            for a, b in self._capitals_names(chunk):
+                candidates.append(Span(offset + a, offset + b, "PERSON", "spaCy NER (capitals)",
+                                       ident_for("PERSON", chunk[a:b]), priority=P_PERSON))
 
         # Our regexes
         for detector in patterns.ALL:
@@ -587,7 +592,7 @@ class Engine:
 
         # OCR'd text: labelled form fields, and names.txt names the OCR misspelled.
         ocr = ocr_ranges(text)
-        for start, end, cat, name in patterns.form_fields(text, ocr):
+        for start, end, cat, name in [*patterns.form_fields(text, ocr), *patterns.capitals_addresses(text, ocr)]:
             prio = P_PERSON if cat == "PERSON" else P_STRUCT
             candidates.append(Span(start, end, cat, name, ident_for(cat, text[start:end]), priority=prio))
         if ocr and self._fuzzy:
@@ -600,6 +605,49 @@ class Engine:
         return result
 
     # ── internals ──
+
+    def _capitals_names(self, chunk: str) -> list[tuple[int, int]]:
+        """People written in capitals ("JANE EXAMPLE" on an invoice or a title), which the
+        model doesn't tag: it reads capitals as headings.
+
+        The chunk is read again with its all-capitals words recased, same length so the
+        positions carry over: a word that isn't an ordinary English word gets a capital
+        ("Jane Example"), and so does an ordinary one right beside it ("Mark Example");
+        the rest go lowercase, so a paragraph of capitals reads as a sentence and is not
+        mistaken for names. A hit counts when it is two to four all-capitals words and one
+        of them is not an ordinary word or a keep-list term. One word alone is left to
+        names.txt, which matches a listed person's surname in any case.
+        """
+        words = list(_CAPS_WORD.finditer(chunk))
+        if not words:
+            return []
+        plain = [self._ordinary(m.group(0)) or self.on_keep_list(m.group(0)) for m in words]
+        if all(plain):
+            return []
+        out = list(chunk)
+        for i, m in enumerate(words):
+            beside = any(
+                0 <= j < len(words) and not plain[j]
+                and chunk[min(m.end(), words[j].end()):max(m.start(), words[j].start())] == " "
+                for j in (i - 1, i + 1)
+            )
+            w = m.group(0)
+            out[m.start():m.end()] = (w[0] + w[1:].lower()) if (not plain[i] or beside) else w.lower()
+        doc = self.analyzer.nlp_engine.nlp["en"]("".join(out))
+        spans = []
+        for ent in doc.ents:
+            if ent.label_ != "PERSON":
+                continue
+            a, b = _trim(chunk, ent.start_char, ent.end_char)
+            toks = chunk[a:b].split()
+            if not 2 <= len(toks) <= 4 or not all(_CAPS_WORD.fullmatch(t.strip(".,")) for t in toks):
+                continue
+            if all(self._ordinary(t.strip(".,")) or self.on_keep_list(t.strip(".,")) for t in toks):
+                continue
+            if self.on_keep_list(chunk[a:b]):
+                continue
+            spans.append((a, b))
+        return spans
 
     def _display_name_is_person(self, raw: str) -> bool:
         """Two to five name-like words, not all ordinary words, and none that marks a business."""

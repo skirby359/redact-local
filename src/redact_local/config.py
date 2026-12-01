@@ -34,6 +34,11 @@ class Profile:
     keep_titled_officials: bool
     official_titles: list[str] = field(default_factory=list)
     redact_possessive_names: bool = False
+    # Opt-in: a detected value is redacted only when its names.txt line is uncommented
+    # (see pipeline._apply_opt_in). False: every detection is redacted.
+    opt_in: bool = False
+    # Take the first word after the date in a new matter folder's name as the client's surname.
+    seed_client_from_folder: bool = True
 
 
 def config_dir(override: str | os.PathLike | None = None) -> Path:
@@ -90,6 +95,8 @@ def load_profile(name: str, cfg: Path) -> Profile:
         keep_titled_officials=bool(merged.get("keep_titled_officials", False)),
         official_titles=[str(t) for t in merged.get("official_titles", [])],
         redact_possessive_names=bool(merged.get("redact_possessive_names", False)),
+        opt_in=bool(merged.get("opt_in", False)),
+        seed_client_from_folder=bool(merged.get("seed_client_from_folder", True)),
     )
 
 

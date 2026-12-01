@@ -21,6 +21,12 @@ Format, one person per line:
 The first run also lists the people the scan found, commented out
 (``# Jane Example =>    # [PERSON-1], 3 mentions in 2 files``), so the user
 uncomments the real ones instead of typing the list from scratch.
+
+Opt-in profiles (``client``) go further: every run lists every value it found, people and
+identifiers (``# (206) 555-0142 =>    # [PHONE-1], ...``), and a value is redacted only
+when its line is uncommented. A commented-out line means "leave it in", once the user has
+saved the file since the line was added (``names.state.json`` tracks that). An identifier
+line is matched by the placeholder in its note, not by its text.
 """
 
 from __future__ import annotations
@@ -112,6 +118,27 @@ class NamesFile:
     exists: bool = False
     # "Dexron VI => KEEP": not a person. Added to this run's keep list, so it stays in the output.
     keep: list[str] = field(default_factory=list)
+    # Placeholders in the "# [PHONE-2]" note of active lines, and of commented-out
+    # suggestion lines. Opt-in profiles decide by these (pipeline._apply_opt_in).
+    selected: set[str] = field(default_factory=set)
+    listed_commented: set[str] = field(default_factory=set)
+
+
+# The "# [PERSON-3], 2 mentions in 1 file" note a suggestion line ends with.
+_NOTE = re.compile(r"\s#\s*\[([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*)\]")
+
+
+def note_placeholder(line: str) -> str | None:
+    """The placeholder in a names.txt line's trailing note, or None."""
+    m = _NOTE.search(line)
+    return m.group(1) if m else None
+
+
+def is_identifier(placeholder: str) -> bool:
+    """True for a placeholder of a pattern-matched value (PHONE-2, VIN-1), not a person."""
+    from redact_local.placeholders import PREFIX
+
+    return re.sub(r"-\d+$", "", placeholder) in set(PREFIX.values()) - {"PERSON"}
 
 
 # Quote marks a name picks up when it is copied from an email header, a signature or OCR
@@ -146,10 +173,17 @@ def parse(path: Path, existing: dict[str, str] | None = None) -> NamesFile:
     nf = NamesFile(exists=path.is_file())
     if not nf.exists:
         return nf
-    for no, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
-        line = normalize_entry(line).strip()
-        if not line or line.startswith("#"):
+    for no, raw in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        line = normalize_entry(raw).strip()
+        if not line:
             continue
+        noted = note_placeholder(line)
+        if line.startswith("#"):
+            if noted and "=>" in line and raw.rstrip() not in _BOILERPLATE:
+                nf.listed_commented.add(noted)
+            continue
+        if noted:
+            nf.selected.add(noted)
         line = _INLINE_COMMENT.sub("", line).strip()
         if not line:
             continue
@@ -163,6 +197,11 @@ def parse(path: Path, existing: dict[str, str] | None = None) -> NamesFile:
             continue
         if role == KEEP_ROLE:
             nf.keep.extend(a.text.strip() for a in aliases)
+            nf.selected.discard(noted)
+            continue
+        if noted and is_identifier(noted):
+            # "509-555-0100 =>   # [PHONE-2]": the detector that found it finds it again, and
+            # the note says to redact it. A name matcher would split an address into words.
             continue
         nf.entries.append(NameEntry(no, aliases, role))
     assign_placeholders(nf, existing or {})
@@ -210,6 +249,32 @@ def write_template(path: Path) -> None:
     path.write_text(TEMPLATE, encoding="utf-8")
 
 
+# A matter folder named by date and matter, "26.03.14ExampleLease": the first word is
+# usually the client's surname.
+_FOLDER_DATE = re.compile(r"^\s*\d{2,4}[.\-_]\d{1,2}[.\-_]\d{1,2}[\s._-]*")
+_FOLDER_WORD = re.compile(r"([A-Z][a-z'’]+)([A-Z][a-z'’]+)?")
+SEED_NOTE = "# from the matter folder name: delete this line if it is not the client's surname"
+
+
+def folder_surname(folder_name: str) -> str:
+    """The first word after the date in a matter folder's name ("" if it has no such shape).
+    "McExampleLease" gives "McExample"."""
+    m = _FOLDER_DATE.match(folder_name)
+    w = _FOLDER_WORD.match(folder_name, m.end()) if m else None
+    if not w:
+        return ""
+    word = w.group(1)
+    if word.lower() in _NAME_PREFIXES and w.group(2):
+        word += w.group(2)
+    return word if len(word) >= 3 else ""
+
+
+def seed_client(path: Path, surname: str) -> None:
+    """Add an active CLIENT line for ``surname`` to a names.txt the run has just created."""
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(f"\n{(surname + ' => CLIENT').ljust(_SUGGEST_COLUMN)}  {SEED_NOTE}\n")
+
+
 def is_untouched_template(path: Path) -> bool:
     """True if names.txt is still exactly the template (nobody has edited it)."""
     try:
@@ -248,8 +313,35 @@ _LEGACY_HELP = [
     "#  - Not a person (a business, a place, an OCR misread): leave it commented",
     "#    out or delete it. To stop it being redacted, add it to _redact\\keep.txt.",
 ]
+# Opt-in profiles: the header says "(opt-in)", and the help states the opt-in rule.
+OPT_IN_MARK = "(opt-in) "
+_OPT_IN_HELP = [
+    "# each line starts with \"# \".",
+    "#",
+    "#  - To REDACT a value: delete the \"# \" at the start of its line. For a person you",
+    "#    can type a role after the =>, e.g.   Jane Example => CLIENT",
+    "#  - Every line you leave commented out is LEFT IN the output, once you have",
+    "#    changed and saved this file. Until then everything listed here stays redacted.",
+    "#  - Values a later run adds are redacted until you save this file again.",
+    "#  - Don't delete lines you don't need: a deleted value is listed again as new.",
+    "#  - The same person spelled several ways: put every spelling on ONE line,",
+    "#    separated by |, e.g.   Jane Example | J. Q. Exampel => CLIENT",
+    "#  - Leave the [XXX-n] note at the end of a line alone: the line is matched by it.",
+    "#",
+]
+# Headings of the opt-in list, most sensitive first. Categories not named go under "Other".
+_GROUPS = [
+    ("# Government and account numbers:", ("SSN", "DRIVER-LICENSE", "CARD", "IBAN", "DOB")),
+    ("# People:", ("PERSON",)),
+    ("# Emails and handles:", ("EMAIL", "HANDLE")),
+    ("# Phone numbers:", ("PHONE",)),
+    ("# Addresses:", ("ADDRESS",)),
+    ("# Vehicles (VINs and plates):", ("VIN", "PLATE")),
+    ("# Other (ticket and order numbers, IP addresses, ...):", ()),
+]
 # Our own instruction lines, whose example names must not count as "already listed".
-_BOILERPLATE = {line.rstrip() for line in [*TEMPLATE.splitlines(), *_SUGGEST_HELP, *_LEGACY_HELP]}
+_BOILERPLATE = {line.rstrip() for line in [*TEMPLATE.splitlines(), *_SUGGEST_HELP, *_LEGACY_HELP, *_OPT_IN_HELP,
+                                           *(g for g, _c in _GROUPS)]}
 
 
 @dataclass
@@ -258,6 +350,80 @@ class Suggestion:
     placeholder: str   # what it is in review.html today, without brackets
     mentions: int
     files: int
+    category: str = "PERSON"
+
+
+# ── Whose save was last: names.state.json (opt-in profiles) ────────────────
+#
+# A commented-out line is left in the output only once the user has seen it. The state
+# file records names.txt as the tool last wrote it (a hash) and the placeholders it has
+# added since the user last saved ("pending"). A names.txt that differs from the hash was
+# saved by the user, so nothing is pending any more. Placeholders only: no values.
+
+STATE_NAME = "names.state.json"
+
+
+@dataclass
+class NamesState:
+    sha256: str = ""
+    pending: set[str] = field(default_factory=set)
+    unreadable: bool = False   # the file is damaged: treat every commented line as pending
+    # What the last run left in the output, so ``check`` judges the output by the run that
+    # wrote it and not by a names.txt edited since.
+    left_in: set[str] = field(default_factory=set)
+
+
+def state_path(names_path: Path) -> Path:
+    return names_path.with_name(STATE_NAME)
+
+
+def file_hash(path: Path) -> str:
+    import hashlib
+
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def load_state(names_path: Path) -> NamesState | None:
+    """The state beside names.txt, or None if there is none (a matter from before opt-in)."""
+    import json
+
+    p = state_path(names_path)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return NamesState(str(data["sha256"]), {str(x) for x in data.get("pending", [])},
+                          left_in={str(x) for x in data.get("left_in", [])})
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return NamesState(unreadable=True)
+
+
+def save_state(names_path: Path, pending: set[str], left_in: set[str] = frozenset(), sha256: str | None = None) -> None:
+    """``sha256``: the hash to record instead of the file's own (to leave a save by the
+    user, made while a run worked, visible to the next run)."""
+    import json
+
+    data = {"version": 2, "sha256": file_hash(names_path) if sha256 is None else sha256,
+            "pending": sorted(pending), "left_in": sorted(left_in)}
+    state_path(names_path).write_text(json.dumps(data, indent=1), encoding="utf-8")
+
+
+def user_saved(names_path: Path, state: NamesState) -> bool:
+    """True if names.txt changed since the tool last wrote it: the user has saved it."""
+    return not state.unreadable and file_hash(names_path) != state.sha256
+
+
+def write_keeping_state(names_path: Path, text: str) -> None:
+    """Write names.txt for the tool (``roles``, ``adopt``) without it counting as the user's
+    save: if the file was as the tool left it, it still is afterwards."""
+    state = load_state(names_path)
+    ours = state is not None and not state.unreadable and not user_saved(names_path, state)
+    names_path.write_text(text, encoding="utf-8")
+    if ours:
+        save_state(names_path, state.pending, state.left_in)
 
 
 def _person_key(text: str) -> str:
@@ -341,6 +507,46 @@ def _suggestion_line(s: Suggestion) -> str:
     note = (f"# [{s.placeholder}], {s.mentions} mention{'' if s.mentions == 1 else 's'} "
             f"in {s.files} file{'' if s.files == 1 else 's'}")
     return f"{left.ljust(_SUGGEST_COLUMN)}  {note}"
+
+
+def noted_placeholders(path: Path) -> set[str]:
+    """Every placeholder in a line note of names.txt, on active and commented lines."""
+    if not path.is_file():
+        return set()
+    return {ph for ph in (note_placeholder(normalize_entry(line)) for line in path.read_text(encoding="utf-8-sig").splitlines()
+                          if line.rstrip() not in _BOILERPLATE) if ph}
+
+
+def append_found(path: Path, found: list[Suggestion], profile_name: str) -> list[str]:
+    """Opt-in profiles: list every value the scan found that no names.txt line notes yet,
+    commented out and grouped by kind. Returns the placeholders added.
+
+    Lines are matched to detections by the "# [PHONE-2]" note, so one value is listed once
+    however it is spelled. Appends only: the user's own lines are never rewritten.
+    """
+    listed = noted_placeholders(path)
+    new = [s for s in found if s.placeholder not in listed]
+    if not new:
+        return []
+    existing = path.read_text(encoding="utf-8-sig") if path.is_file() else ""
+    today = date.today().isoformat()
+    if OPT_IN_MARK in existing:
+        block = ["#", f"# NEW on {today} ({profile_name} profile): redacted until you save this file."]
+    else:
+        block = [
+            (SUGGEST_HEADER + OPT_IN_MARK).ljust(78, "─"),
+            f"# What the scan found on {today} ({profile_name} profile). Nothing below is chosen yet:",
+            *_OPT_IN_HELP,
+        ]
+    named = {c for _g, cats in _GROUPS for c in cats}
+    for heading, cats in _GROUPS:
+        group = [s for s in new if (s.category in cats if cats else s.category not in named)]
+        if group:
+            block += [heading, *(_suggestion_line(s) for s in group)]
+    lead = "" if not existing else ("\n" if existing.endswith("\n") else "\n\n")
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(lead + "\n".join(block) + "\n")
+    return [s.placeholder for s in new]
 
 
 def append_suggestions(path: Path, suggestions: list[Suggestion], profile_name: str) -> int:
@@ -599,11 +805,11 @@ def add_spellings(path: Path, additions: list[tuple[str, str]], key_values: dict
         return result
     backup = path.with_suffix(".txt.bak")
     backup.write_text(text, encoding="utf-8")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_keeping_state(path, "\n".join(lines) + "\n")
     try:
         parse(path)
     except SafeError:
-        path.write_text(text, encoding="utf-8")   # put it back as it was
+        write_keeping_state(path, text)   # put it back as it was
         raise
     result.lines.sort()
     return result
@@ -695,11 +901,11 @@ def set_roles(path: Path, assignments: list[tuple[str, str]], key_values: dict[s
 
     backup = path.with_suffix(".txt.bak")
     backup.write_text(text, encoding="utf-8")
-    path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    write_keeping_state(path, "\n".join(new_lines) + "\n")
     try:
         parse(path)
     except SafeError:
-        path.write_text(text, encoding="utf-8")   # put it back as it was
+        write_keeping_state(path, text)   # put it back as it was
         raise
     return result
 

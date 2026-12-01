@@ -1,6 +1,6 @@
 """Command line for redact-local.
 
-    redact-local run <path> [--profile client|court-records] [--suggest-names]
+    redact-local run <path> [--profile client|strict|court-records] [--suggest-names] [--convert]
     redact-local roles <folder> PERSON-4=OWNER PERSON-9=KEEP ...
     redact-local restore <draft> --matter <folder> [--court]
     redact-local check <folder>
@@ -89,7 +89,8 @@ def cmd_run(args) -> int:
     log_path = private / "run.log"
     with _quiet(log_path):
         try:
-            result = pipeline.run(args.path, args.profile, args.config, suggest_names=args.suggest_names)
+            result = pipeline.run(args.path, args.profile, args.config, suggest_names=args.suggest_names,
+                                  convert=args.convert)
         except SafeError:
             raise
         except BaseException:
@@ -130,7 +131,22 @@ def cmd_run(args) -> int:
     names_txt = result.private / "names.txt"
     found = _plural(result.names_suggested, "person", "people")
     uncomment = "  Uncomment the real ones (a role after => is optional), delete the rest, then rerun."
-    if result.names_created:
+    if result.opt_in:
+        values = _plural(result.names_suggested, "value")
+        if result.names_created:
+            print(f"names.txt: none yet, so one was created at {names_txt}")
+            print(f"  It lists {values} the scan found, commented out." if result.names_suggested
+                  else "  The scan found nothing to list. Add the people to remove, then rerun.")
+        elif result.names_suggested:
+            print(f"names.txt: added {values} the scan found, commented out, to {names_txt}")
+        print(f"Left in (commented out in names.txt): {_plural(result.left_in[0], 'occurrence')} "
+              f"of {_plural(result.left_in[1], 'value')}")
+        if result.pending:
+            print(f"NEW, redacted until you change and save names.txt: {_plural(result.pending, 'listed value')}")
+            print("  Uncomment each line to redact (a role after => is optional for a person), leave the rest "
+                  "commented out, save, then rerun.")
+            print("  Lines left commented out are then LEFT IN the output.")
+    elif result.names_created:
         print(f"names.txt: none yet, so one was created at {names_txt}")
         if result.names_suggested:
             print(f"  It lists {found} the scan found, commented out.")
@@ -142,6 +158,13 @@ def cmd_run(args) -> int:
         print(uncomment)
     elif args.suggest_names and not result.names_suggest_failed:
         print("names.txt: no new people to suggest.")
+    if result.client_seeded:
+        print("names.txt: an active CLIENT line was added from the first word of the matter folder's name.")
+        print("  Add the client's first name to that line, or delete the line if it is not the client's surname.")
+    if result.legacy_names:
+        print("names.txt: written before opt-in, so every detection is still redacted (commented lines too).")
+        print("  To switch this matter to opt-in, rerun with --convert. Everything listed then stays redacted")
+        print("  until you change and save names.txt; after that, commented lines are left in the output.")
     if result.names_suggest_failed:
         print("names.txt: suggestions could not be added (details in the private run.log).")
     if f["attachments_not_processed"]:
@@ -274,6 +297,8 @@ def cmd_check(args) -> int:
             extra = " (" + ", ".join(f"{c} {n}" for c, n in sorted(cats.items())) + ")"
         print(f"{label}: {len(fs)}{extra}")
     print(f"Skipped as ordinary words, keep-list terms or form labels: {_plural(result.skipped_values, 'value')}")
+    if result.left_in:
+        print(f"Left in on purpose (commented out in names.txt), not reported: {_plural(result.left_in, 'value')}")
     if not result.findings:
         print("Nothing found. That lowers the risk; it doesn't prove the output is clean.")
     else:
@@ -410,7 +435,11 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--config", default=None, help="Config folder (default: the repo's config/).")
     r.add_argument("--suggest-names", action="store_true",
                    help="Add people this run found to names.txt, commented out, if they aren't on it yet "
-                        "(done anyway while names.txt is still the blank template).")
+                        "(done anyway while names.txt is still the blank template). Opt-in profiles list "
+                        "every value found on every run, so they don't need it.")
+    r.add_argument("--convert", action="store_true",
+                   help="Switch a matter whose names.txt was written before opt-in: list every value found, and "
+                        "keep all of it redacted until you change and save names.txt.")
     r.set_defaults(func=cmd_run)
 
     s = sub.add_parser("restore", help="Swap placeholders in a draft back to the real values.")

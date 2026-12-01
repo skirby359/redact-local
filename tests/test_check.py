@@ -8,11 +8,11 @@ from conftest import CLIENT, CONFIG, LETTER, NAMES_TXT, assert_no_secrets, cli, 
 from redact_local import check, names
 
 
-def _setup(matter, names_txt: str | None = None):
+def _setup(matter, names_txt: str | None = None, profile: str = "client"):
     if names_txt is not None:
         (matter / "_redact" / "names.txt").write_text(names_txt, encoding="utf-8")
     (matter / "letter.txt").write_text(LETTER, encoding="utf-8")
-    run(matter)
+    run(matter, profile)
 
 
 def _leak(matter, extra: str) -> None:
@@ -55,7 +55,7 @@ def test_adopt_adds_the_word_to_the_persons_line(matter, tmp_path):
 
 
 def test_adopt_activates_a_commented_suggestion(matter, tmp_path):
-    _setup(matter, NAMES_TXT + "# Robert Fakename =>                       # [PERSON-7], 1 mention in 1 file\n")
+    _setup(matter, NAMES_TXT + "# Robert Fakename =>                       # [PERSON-7], 1 mention in 1 file\n", "strict")
     _leak(matter, "\nRobert Fakename was cc'd.\n")
     res = check.run_check(matter, CONFIG)
     f = next(f for f in res.of("known") if f.value == "Robert Fakename")

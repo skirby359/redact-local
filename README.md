@@ -75,12 +75,13 @@ run → confirm the suggested names.txt → check review.html → fix the lists 
    ```
    redact-local run "C:\path\to\matter"
    ```
-   It prints counts and paths, nothing else. If the matter has no `names.txt` yet, the
-   run creates `<matter>\_redact\names.txt` listing the people it found, commented out
-   (see [Suggested names](#suggested-names)). You can also write `names.txt` yourself
-   before the first run (format below).
-2. **Confirm the suggestions in `names.txt`**: uncomment the real people, give them roles
-   if you like (`=> CLIENT`), and leave the rest commented out.
+   It prints counts and paths, nothing else. The run lists every value it found (people,
+   phones, addresses, VINs...) in `<matter>\_redact\names.txt`, commented out, and
+   redacts all of it for now (see [Opt-in: you choose what is redacted](#opt-in-you-choose-what-is-redacted)).
+   You can also write `names.txt` yourself before the first run (format below).
+2. **Choose in `names.txt`**: uncomment each line to redact, give people roles if you
+   like (`=> CLIENT`), leave the rest commented out, and save. **Lines left commented
+   out are left in the output** from the next run on.
 3. **Open `<matter>\_redact\review.html` yourself.** It lists every redacted value,
    everything kept and why, and "possible misses".
 4. **Fix the lists**: misses go in `names.txt`; false positives go in `config\keep.txt`
@@ -186,7 +187,56 @@ Lee Witness
 - A line starting with `#` is a comment, and so is anything after ` #` on a line
   (`Jane Example => CLIENT   # met 3/2`).
 
-### Suggested names
+### Opt-in: you choose what is redacted
+
+The default `client` profile is opt-in. Every run lists each value the detectors found
+that `names.txt` doesn't list yet, **commented out** and grouped by kind (government and
+account numbers first, then people, emails, phones, addresses, vehicles, other):
+
+```
+# Government and account numbers:
+# 219-44-6012 =>                          # [SSN-1], 1 mention in 1 file
+# People:
+# Jane Example =>                         # [PERSON-1], 7 mentions in 3 files
+# Phone numbers:
+# (206) 555-0142 =>                       # [PHONE-1], 2 mentions in 2 files
+```
+
+- **Delete the `# ` to redact** that value. A person's line is then a names.txt entry like
+  any other (role, aliases, variants). An identifier's line is matched by its
+  `# [PHONE-1]` note, so leave the note in place.
+- **A line you leave commented out is left in the output**, once you have changed and
+  saved `names.txt`.
+- **Until you save, everything listed stays redacted.** The same goes for values a later
+  run adds (under a `# NEW on <date>` heading): redacted until you save the file again.
+  The run prints how many are waiting. The tool tells your save from its own by a hash
+  kept in `_redact\names.state.json` (placeholders only, no values); `roles` and `adopt`
+  edit `names.txt` without counting as your save.
+- **Don't delete lines** you don't need: a deleted value is listed again as new.
+- A names.txt match is always redacted. `=> KEEP` still works and means the same as
+  leaving the line commented out.
+
+**The client is seeded from the folder name.** A new matter in a folder named by date
+and matter (`26.03.14ExampleLease`) gets an active `Example => CLIENT` line on its first
+run: the first word after the date, unless it is an ordinary English word. Every form of
+that surname is then redacted from the start (capitals, run together, OCR-garbled). Add
+the first name to the line, or delete the line if the word isn't the client's surname.
+Turn it off with `seed_client_from_folder = false` in `profiles.toml`.
+
+**Capitals.** Names printed in capitals on forms (`JANE EXAMPLE`) are found by reading
+all-capitals words a second time with ordinary casing. In OCR'd text, a street address
+with every space lost (`1234EXAMPLEPLUNIT5`) and a ZIP+4 glued to its city and state are
+found too.
+
+A matter that was run before opt-in keeps redacting everything, and the run says so.
+`run --convert` switches it: identifiers are listed, and everything stays redacted until
+you save `names.txt`.
+
+`--profile strict` is the old behaviour: every detection is redacted whatever
+`names.txt` says, and only people are suggested. The rest of this section describes
+`strict` and `court-records`.
+
+### Suggested names (strict and court-records)
 
 While `names.txt` is new, or still the untouched blank template, a run adds the people
 the model found to it, **commented out**, under a "Suggested by redact-local" header:
@@ -368,11 +418,13 @@ last modified by) are not extracted, so they never reach the output folder.
 
 | Profile | What it does |
 |---|---|
-| `client` (default) | Strict. Every person not on a keep list is redacted, including names inside citations. |
+| `client` (default) | Opt-in. `names.txt` lists every value the scan found; only the lines you uncomment are redacted, and the rest is left in once you have saved the file. |
+| `strict` | Every detection not on a keep list is redacted, including names inside citations, whatever `names.txt` says. Use it for voter data. |
 | `court-records` | For public court records. Also keeps case names in citations, court case numbers, WSBA numbers, names right after a judicial title (Judge, Justice, Hon., Commissioner...) and names directly followed by a WSBA number (counsel). Add judges and counsel you've decided may stay to `config/keep-court-records.txt`. Contact details and IDs are still removed. |
 
 **Choosing a looser profile is your policy call, not the tool's.** And **voter data stays
-strict** even though it's public record: never run voter files through `court-records`.
+on `strict`** even though it's public record: never run voter files through `client` or
+`court-records`.
 
 ## The review sheet
 
@@ -410,7 +462,8 @@ the output, `key.csv` and `names.txt` (the tool reads them; nothing is printed) 
 
 - **Known values**: a spelling the key holds, or an alias on any names.txt line
   (commented-out suggestions too), still in the output. The run redacted it somewhere, so
-  finding it elsewhere is a miss.
+  finding it elsewhere is a miss. A value an opt-in run left in on purpose (its line is
+  commented out) is not reported by any of the checks; `check` prints how many there are.
 - **Words next to a person's placeholder**: a capitalized word right beside one
   (`[PERSON-3], Jane`, `JANE' [PERSON-3]`), usually the half of a name nobody listed.
 - **Words of a person's name on their own**, capitalized.

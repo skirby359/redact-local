@@ -46,7 +46,12 @@ Follow them exactly.
    To fix a miss yourself, use `adopt` with a `check` finding id, or `roles`: both copy
    the value from the key or the output on the machine, so nobody types it.
 7. If a task can't be done without seeing the originals, stop and say so.
-8. Voter data stays on the strict `client` profile, even though it's public record.
+8. Voter data is always run with `--profile strict`, even though it's public record.
+9. **Never write to `names.txt` yourself** (no script, no append). The default profile
+   leaves in every value whose line is commented out once the *user* has saved the file,
+   and a write of yours would look like the user's save. Change it only through `roles`
+   and `adopt`, which keep that distinction. `roles PERSON-9=` uncomments a line (redact
+   it, no role); `roles PHONE-3=` does the same for an identifier.
 
 ## Commands
 
@@ -54,8 +59,10 @@ The CLI runs from its own venv, with `-I` so nothing in the current folder is im
 
 ```
 "{{PYTHON}}" -I -m redact_local run "<folder or file>"
+"{{PYTHON}}" -I -m redact_local run "<folder>" --profile strict
 "{{PYTHON}}" -I -m redact_local run "<folder>" --profile court-records
-"{{PYTHON}}" -I -m redact_local run "<folder>" --suggest-names
+"{{PYTHON}}" -I -m redact_local run "<folder>" --convert
+"{{PYTHON}}" -I -m redact_local run "<folder>" --profile strict --suggest-names
 "{{PYTHON}}" -I -m redact_local roles "<folder>" PERSON-4=OWNER PERSON-2=SHOP PERSON-9=KEEP
 "{{PYTHON}}" -I -m redact_local restore "<draft.md|.txt|.docx>" --matter "<folder>"
 "{{PYTHON}}" -I -m redact_local restore "<draft.md|.txt|.docx>" --matter "<folder>" --court
@@ -71,7 +78,8 @@ names.txt, a capitalized word beside a person's placeholder, a word of a person'
 its own, identifier shapes, and names.txt problems. It prints finding ids (`F4`),
 placeholders, names.txt line numbers and counts; the text is in `_redact\check.txt`, for
 the user. Exit 5 means it found something. `adopt <folder> F4` adds that finding's word to
-the person's names.txt line (activating a commented one); `where` prints the line a
+the person's names.txt line (activating a commented one, which redacts that person). Values
+the user left in on purpose are not findings; `check` prints how many. `where` prints the line a
 placeholder is on now. Line numbers move when `roles` merges lines: look them up with
 `where` before telling the user a line number.
 
@@ -111,25 +119,39 @@ line of each output file show the tool version, as `0.2.0 (b62ff95)`: the versio
 the git commit. `+changes` after the commit means the run used uncommitted code. Use it
 when the user asks which version produced a run.
 
-Profiles: `client` (default, strict: every person not on a keep list is redacted) and
-`court-records` (keeps judges, counsel and citations; still removes contact details and
-IDs). Choosing the looser profile is the user's call. Ask; don't pick it yourself.
+Profiles:
+- `client` (default) is **opt-in**. `names.txt` lists every value the scan found (people
+  and identifiers), commented out. A value is redacted only when the user uncomments its
+  line; **a line left commented out is left in the output** once the user has changed and
+  saved the file. Until then, and for values a later run adds, everything listed stays
+  redacted. So the output can contain real names and numbers the user chose to leave in:
+  that is expected, not a leak to report.
+- `strict` redacts every detection whatever `names.txt` says. Voter data always uses it.
+- `court-records` keeps judges, counsel and citations; still removes contact details and
+  IDs.
+
+Choosing a profile other than the default is the user's call. Ask; don't pick it yourself.
 
 ## Workflow
 
-1. **Run** the CLI on the matter folder. Relay the counts and the paths it prints. The user
-   doesn't need to write `names.txt` first: if there isn't one, the run creates
-   `<folder>\_redact\names.txt` listing the people it found, **commented out**, and
-   prints how many. While `names.txt` is still the untouched blank template (a matter
-   started before this feature), a run fills in the suggestions the same way.
-   `--suggest-names` adds people found later to a `names.txt` the user has already
-   edited (only ones not on it yet; the user's lines are never changed).
-2. **The user edits `names.txt`**: deletes the `# ` in front of each real person, adds a
-   role after `=>` if they want one (`Jane Example => CLIENT`, so the output says
-   `[CLIENT]` instead of `[PERSON-3]`), and leaves the rest commented out. A suggestion
-   that isn't a person (a part name, a line of work notes) gets `=> KEEP`: the next run
-   leaves it in the output. One person per line:
-   `Jane Example | @jexample | jane@example.com => CLIENT`.
+1. **Run** the CLI on the matter folder. Relay the counts and the paths it prints,
+   including the two opt-in lines: "Left in (commented out in names.txt)" and "NEW,
+   redacted until you change and save names.txt". The user doesn't need to write
+   `names.txt` first: the run creates `<folder>\_redact\names.txt` and lists what it
+   found, **commented out**. Every later run adds what it finds new, under a NEW heading.
+   If the run says "an active CLIENT line was added", it took the first word of the
+   folder name as the client's surname: tell the user to add the first name to that line,
+   or delete the line if it is wrong.
+   If the run says names.txt was "written before opt-in", the matter still redacts
+   everything; `--convert` switches it, and that is the user's call.
+2. **The user edits `names.txt`**: deletes the `# ` in front of each value to redact, adds
+   a role after `=>` for a person if they want one (`Jane Example => CLIENT`, so the
+   output says `[CLIENT]` instead of `[PERSON-3]`), leaves the rest commented out, and
+   **saves**. Tell them plainly that what stays commented out will be in the output you
+   read. They should not delete lines (a deleted value is listed again as new). One
+   person per line: `Jane Example | @jexample | jane@example.com => CLIENT`.
+   While the run still reports NEW values, don't read the output on the strength of an
+   earlier review: ask the user to look at the NEW lines and save.
 3. **The user opens `review.html`** and fixes the lists. Possible misses are listed most
    likely first; point them at the "Likely" group (the run prints how many):
    - something real left in → add it to `_redact\names.txt`
@@ -154,9 +176,12 @@ IDs). Choosing the looser profile is the user's call. Ask; don't pick it yoursel
    - Something redacted that plainly isn't a person (a part name, `[PERSON-7] 6 hrs`):
      propose `PERSON-7=KEEP` the same way. It will appear in the output after the rerun,
      so the user decides.
-   - If you find a name or identifier while reading, it has already reached the model:
-     say so at once (file, line, which fields), then fix it yourself with `check` +
-     `adopt` (or `roles`) rather than handing the user instructions, and rerun.
+   - If you find a name or identifier while reading that looks like it should have been
+     redacted, it has already reached the model: say so at once (file, line, which
+     fields). It may be one the user left in on purpose, so ask before changing anything.
+     To redact it, use `check` + `adopt` or `roles <PLACEHOLDER>=` rather than handing
+     the user instructions, and rerun. A value the scan never detected has no placeholder:
+     the user adds it to `names.txt`.
 7. **Draft** with placeholders. Save the draft in `<folder>\_drafts\` (create it if it
    isn't there). Only that exact folder, at the top of the matter, is skipped: a draft
    saved anywhere else inside the matter would be read as a document on the next run.

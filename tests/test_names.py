@@ -163,7 +163,7 @@ def test_a_run_suggests_people_but_not_labels_code_or_network_terms(tmp_path):
     (m / "form.txt").write_text("Contact us\nEmail *\nnobody@example.com\nPick a topic below", encoding="utf-8")
     (m / "log.txt").write_text("Commit note: drop IsChecked Trigger that reset the focus ring", encoding="utf-8")
     (m / "people.txt").write_text(f"Ms. DeShawn McDonald met {OTHER} about the appeal.", encoding="utf-8")
-    run(m)
+    run(m, "strict")
     body = (m / "_redact" / "names.txt").read_text(encoding="utf-8")
     suggested = {line.split("=>")[0].lstrip("# ").strip() for line in body.splitlines()
                  if line.startswith("# ") and "mention" in line}
@@ -177,9 +177,9 @@ def test_first_run_suggests_people_and_an_uncommented_line_takes_a_role(tmp_path
     m = tmp_path / "Matter 003"
     m.mkdir()
     (m / "letter.txt").write_text(f"I spoke with {OTHER} yesterday about the appeal.", encoding="utf-8")
-    result = run(m)
+    result = run(m, "strict")
     assert result.names_created and result.names_suggested == 1
-    assert result.summary["names_txt"] == {"entries": 0, "suggestions_added": 1}
+    assert result.summary["names_txt"]["entries"] == 0 and result.summary["names_txt"]["suggestions_added"] == 1
     names_txt = m / "_redact" / "names.txt"
     body = names_txt.read_text(encoding="utf-8")
     assert f"# {OTHER} =>" in body
@@ -187,12 +187,12 @@ def test_first_run_suggests_people_and_an_uncommented_line_takes_a_role(tmp_path
     assert "listing 1 person the scan found, commented out" in review
 
     # names.txt is no longer the blank template, so a plain rerun leaves it alone.
-    assert run(m).names_suggested == 0
+    assert run(m, "strict").names_suggested == 0
     assert names_txt.read_text(encoding="utf-8") == body
 
     # Uncomment the suggestion and give it a role; the note after it is a comment.
     names_txt.write_text(body.replace(f"# {OTHER} =>", f"{OTHER} => WITNESS"), encoding="utf-8")
-    run(m)
+    run(m, "strict")
     out = next(iter(outputs(m).values()))
     assert "[WITNESS]" in out and "Fakename" not in out and "Robert" not in out
 
@@ -327,15 +327,15 @@ def test_suggest_flag_adds_only_people_not_listed_and_keeps_the_users_lines(matt
     (matter / "letter.txt").write_text(LETTER, encoding="utf-8")
     names_txt = matter / "_redact" / "names.txt"
     before = names_txt.read_text(encoding="utf-8")
-    assert run(matter).names_suggested == 0                  # the user's own names.txt: left alone
+    assert run(matter, "strict").names_suggested == 0        # the user's own names.txt: left alone
     assert names_txt.read_text(encoding="utf-8") == before
 
-    assert run(matter, suggest_names=True).names_suggested >= 1
+    assert run(matter, "strict", suggest_names=True).names_suggested >= 1
     body = names_txt.read_text(encoding="utf-8")
     assert body.startswith(before)
     assert f"# {OTHER} =>" in body
     assert "# Quentin Fakerton" not in body and "# Marisol Testwell" not in body   # already listed
-    assert run(matter, suggest_names=True).names_suggested == 0
+    assert run(matter, "strict", suggest_names=True).names_suggested == 0
 
 
 def test_one_word_names_inside_run_together_words():

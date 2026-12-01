@@ -75,7 +75,7 @@ def test_suggested_names_are_reported_as_a_count_only(tmp_path):
     m = tmp_path / "Matter 005"
     m.mkdir()
     (m / "letter.txt").write_text(LETTER + "\nZorbleflax was cc'd.\n", encoding="utf-8")
-    proc = cli("run", str(m), "--config", str(CONFIG), cwd=tmp_path)
+    proc = cli("run", str(m), "--config", str(CONFIG), "--profile", "strict", cwd=tmp_path)
     console = proc.stdout + proc.stderr
     assert proc.returncode == 0, console
     assert_no_secrets(console)
@@ -83,7 +83,7 @@ def test_suggested_names_are_reported_as_a_count_only(tmp_path):
     names_txt = (m / "_redact" / "names.txt").read_text(encoding="utf-8")
     assert "# Robert Fakename =>" in names_txt
 
-    proc = cli("run", str(m), "--config", str(CONFIG), "--suggest-names", cwd=tmp_path)
+    proc = cli("run", str(m), "--config", str(CONFIG), "--profile", "strict", "--suggest-names", cwd=tmp_path)
     console = proc.stdout + proc.stderr
     assert proc.returncode == 0, console
     assert_no_secrets(console)

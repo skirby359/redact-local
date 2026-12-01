@@ -3,11 +3,15 @@
 # A profile decides how strict a run is. Pick one with --profile; the default
 # is "client".
 #
+# "client" is opt-in: names.txt lists what the scan found, and only the lines
+# you uncomment are redacted. "strict" redacts every detection, whatever
+# names.txt says.
+#
 # Choosing a looser profile is a policy call that you make, not the tool.
 # "court-records" leaves judges, counsel and case citations in place because
 # they are public record. That reasoning does NOT extend to voter data:
-# voter files are public record too, but they stay on the strict "client"
-# profile. Never run voter data through court-records.
+# voter files are public record too, but they stay on the "strict" profile.
+# Never run voter data through client or court-records.
 #
 # Every profile starts from [defaults] and overrides what it lists.
 
@@ -61,6 +65,17 @@ name_variants = ["full", "last-first", "initial-last", "first", "last"]
 # possessive counts. Ordinary words ("Driver's", "Children's") are left alone.
 redact_possessive_names = false
 
+# Opt-in redaction. true: names.txt lists every value the scan found, commented
+# out, and a value is redacted only when you uncomment its line. Values the scan
+# has just added stay redacted until you save names.txt. false: every detection
+# is redacted.
+opt_in = false
+
+# A new matter in a folder named by date and matter ("26.03.14ExampleLease") gets an
+# active "Example => CLIENT" line in names.txt on its first run: the first word after
+# the date, unless it is an ordinary English word. Delete the line if it is wrong.
+seed_client_from_folder = true
+
 # Leave the case name inside a legal citation alone ("State v. Example,
 # 123 Wn.2d 456"). The reporter/statute part of a citation is always kept.
 protect_citation_names = false
@@ -78,7 +93,13 @@ official_titles = [
 
 
 [profiles.client]
-description = "Strict default. Every person not on a keep list is redacted, including names inside citations."
+description = "Default, opt-in. names.txt lists what the scan found; only the lines you uncomment are redacted."
+redact_possessive_names = true
+opt_in = true
+
+
+[profiles.strict]
+description = "Strict. Every detection not on a keep list is redacted, including names inside citations. Use for voter data."
 redact_possessive_names = true
 
 

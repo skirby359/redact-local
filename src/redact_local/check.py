@@ -6,7 +6,8 @@ Reads the matter's redacted output, ``key.csv`` and ``names.txt`` and looks for:
 
 1. Known values: a spelling the key holds, or an alias on any names.txt line (commented-out
    suggestions too), still in the output. It was redacted somewhere, so finding it elsewhere
-   is a miss.
+   is a miss. Not in an opt-in run for a value the run left in on purpose (its names.txt
+   line is commented out and the user has seen it): those are skipped in every check.
 2. Name words: one word of a person's known spelling, capitalized, on its own.
 3. Neighbours: a capitalized word right next to a person's placeholder ("[PERSON-3], Jane",
    "JANE' [PERSON-3]"): usually the half of the name nobody listed.
@@ -87,6 +88,7 @@ class CheckResult:
     skipped_values: int      # ordinary words, keep-list terms and form labels not searched
     report: Path
     data: Path
+    left_in: int = 0         # opt-in: values the run left in on purpose, not reported
 
     def of(self, kind: str) -> list[Finding]:
         return [f for f in self.findings if f.kind == kind]
@@ -241,6 +243,15 @@ def run_check(path, config=None) -> CheckResult:
     def names_line(ph: str, value: str) -> int:
         return line_of_ph.get(ph) or line_of_value.get(" ".join(re.findall(r"[^\W_]+", value.casefold())), 0)
 
+    # Opt-in runs: what the last run left in on purpose (commented out in names.txt). Those
+    # values are in the key and on names.txt lines, and are not findings.
+    state = names.load_state(names_path) if profile.opt_in else None
+    left_in = set(state.left_in) if state is not None else set()
+    left_spans: dict[str, list[tuple[int, int]]] = defaultdict(list)
+
+    def in_left(rel: str, a: int, b: int) -> bool:
+        return any(a < s1 and s0 < b for s0, s1 in left_spans[rel])
+
     findings: list[Finding] = []
     by_key: dict[tuple, Finding] = {}
 
@@ -263,11 +274,20 @@ def run_check(path, config=None) -> CheckResult:
         for a in aliases:
             kind = names._classify(a).kind
             cat = {"email": "EMAIL", "phone": "PHONE", "handle": "HANDLE"}.get(kind, "NAME")
+            if ph and names.is_identifier(ph):
+                cat = registry.category.get(ph, cat)      # "# 1HGCM... =>  # [VIN-1]" is a VIN, not a name
             values.setdefault(a.casefold(), (a, ph, cat))
     skipped = 0
     keep_phs = {ph for _no, ph, active, _a, role in lines if ph and active and role.upper() == names.KEEP_ROLE}
     known_spans: dict[str, list[tuple[int, int]]] = defaultdict(list)
-    for value, ph, cat in values.values():
+    for value, ph, cat in sorted(values.values(), key=lambda v: v[1] not in left_in):   # left-in values first
+        if ph in left_in:
+            # Left in on purpose: remember where, so its words and shape aren't findings either.
+            rx = _value_regex(value, cat)
+            for d in docs:
+                for m in (rx.finditer(d.masked) if rx else ()):
+                    left_spans[d.rel].append(m.span())
+            continue
         tokens = re.findall(r"[^\W_]+", value)
         if (ph in keep_phs or words.kept(value) or words.mostly_kept(value)
                 or (len(tokens) == 1 and cat not in _DIGIT_CATEGORIES and words.skip_word(tokens[0]))):
@@ -279,6 +299,8 @@ def run_check(path, config=None) -> CheckResult:
             continue
         for d in docs:
             for m in rx.finditer(d.masked):
+                if in_left(d.rel, *m.span()):
+                    continue      # part of a longer value that was left in
                 if cat in {"PERSON", "NAME"} and len(tokens) == 1 and not _capitalized(m.group(0)):
                     continue      # "will" the word, not Will the person
                 f = finding("known", (value.casefold(),), placeholder=ph, names_line=names_line(ph, value),
@@ -289,7 +311,7 @@ def run_check(path, config=None) -> CheckResult:
     # 2. Name words: one word of a person's spelling, capitalized, on its own.
     person_words: dict[str, set[str]] = defaultdict(set)
     for value, ph, cat in values.values():
-        if cat not in {"PERSON", "NAME"} or not ph or ph in keep_phs or words.mostly_kept(value):
+        if cat not in {"PERSON", "NAME"} or not ph or ph in keep_phs or ph in left_in or words.mostly_kept(value):
             continue
         toks = [names._strip_quotes(t) for t in re.findall(r"[^\W\d_][^\W\d_'’-]*", value)]
         if len(toks) < 2:
@@ -302,7 +324,8 @@ def run_check(path, config=None) -> CheckResult:
         ph = sorted(phs)[0]
         for d in docs:
             for m in rx.finditer(d.masked):
-                if not _capitalized(m.group(0)) or any(a <= m.start() < b for a, b in known_spans[d.rel]):
+                if (not _capitalized(m.group(0)) or any(a <= m.start() < b for a, b in known_spans[d.rel])
+                        or in_left(d.rel, *m.span())):
                     continue
                 f = finding("word", (word,), placeholder=ph, names_line=line_of_ph.get(ph, 0),
                             category="NAME", value=m.group(0))
@@ -326,6 +349,8 @@ def run_check(path, config=None) -> CheckResult:
                 w = grp.group(1).strip("'’-")
                 if not w or not w[0].isupper() or words.skip_word(w) or _PH.fullmatch(f"[{w}]"):
                     continue
+                if in_left(d.rel, a, a + len(grp.group(1))):
+                    continue
                 f = finding("neighbour", (ph, w.casefold()), placeholder=ph, names_line=line_of_ph.get(ph, 0),
                             category="NAME", value=w)
                 if w.istitle() and not f.value.istitle():
@@ -343,7 +368,7 @@ def run_check(path, config=None) -> CheckResult:
         hits += [(m.start(), m.end(), "SSN") for m in _SSN.finditer(d.masked)]
         hits += [(m.start(), m.end(), "CARD") for m in _CARD.finditer(d.masked) if _luhn(m.group(0))]
         for a, b, cat in hits:
-            if any(s0 <= a and b <= s1 for s0, s1 in skip):
+            if any(s0 <= a and b <= s1 for s0, s1 in skip) or in_left(d.rel, a, b):
                 continue
             value = d.masked[a:b]
             f = finding("shape", (cat, re.sub(r"\s+", " ", value).casefold()), category=cat, value=value)
@@ -357,7 +382,8 @@ def run_check(path, config=None) -> CheckResult:
             roles[role.upper()].append(no)
         if not active and role:
             finding("names", (no, "commented role"), names_line=no,
-                    note=f"line {no}: a role is typed, but the line still starts with '#', so it is ignored")
+                    note=f"line {no}: a role is typed, but the line still starts with '#', so it is ignored"
+                         + (" and the value is left in the output" if state is not None else ""))
     if names_path.is_file():
         for no, raw in enumerate(names_path.read_text(encoding="utf-8-sig").splitlines(), 1):
             m = _NOTE.search(raw)
@@ -379,7 +405,7 @@ def run_check(path, config=None) -> CheckResult:
         f.id = f"F{n}"
     report, data = private / CHECK_TXT, private / CHECK_JSON
     _write(report, data, matter, docs, findings, skipped)
-    return CheckResult(matter, len(docs), findings, skipped, report, data)
+    return CheckResult(matter, len(docs), findings, skipped, report, data, left_in=len(left_in))
 
 
 def _luhn(number: str) -> bool:

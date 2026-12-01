@@ -75,8 +75,13 @@ class RunResult:
     summary: dict
     names_created: bool
     blocked: list[dict]
-    names_suggested: int = 0          # people added to names.txt, commented out
+    names_suggested: int = 0          # people (opt-in: values) added to names.txt, commented out
     names_suggest_failed: bool = False
+    opt_in: bool = False              # this run decided by names.txt (see _apply_opt_in)
+    legacy_names: bool = False        # opt-in profile, but names.txt predates opt-in: all redacted
+    left_in: tuple[int, int] = (0, 0)  # opt-in: (occurrences, distinct values) left in the output
+    pending: int = 0                  # opt-in: listed values still redacted until the user saves names.txt
+    client_seeded: bool = False       # an active CLIENT line was added from the matter folder's name
     legacy_out: Path | None = None    # an older "<matter> - redacted" folder, left alone
     drafts_dir: Path | None = None    # <matter>\_drafts, when present: not read as input
 
@@ -305,6 +310,66 @@ def _suggest_people(results: list[FileResult], ordinary: set[str] = frozenset())
     return out
 
 
+LEFT_IN = "names.txt: left in"   # Kept.reason of a value an opt-in run leaves in the output
+
+
+def _analyses(fr: FileResult) -> list:
+    return [*fr.name_analyses, *([fr.analysis] if fr.analysis else [])]
+
+
+def _found_values(results: list[FileResult], ordinary: set[str] = frozenset()) -> list[names.Suggestion]:
+    """Opt-in profiles: one entry per placeholder for everything the detectors found
+    (people and identifiers; not names.txt matches), after placeholders are set.
+
+    Nothing is filtered out: a value that isn't listed could never be left in, and one
+    that is left in must have been shown. A person is written as ``clean_suggestion``
+    cleans it where that leaves something.
+    """
+    groups: dict[str, tuple[Counter, set, list, str]] = {}
+    for fr in results:
+        for a in _analyses(fr):
+            for s in a.spans:
+                if s.detector.startswith("names.txt") or not s.placeholder:
+                    continue
+                raw = a.text[s.start:s.end]
+                value = names.clean_suggestion(raw, ordinary) if s.category == "PERSON" else ""
+                value = value or " ".join(re.sub(r"=>|[|#]", " ", raw).split())
+                forms, files, count, _cat = groups.setdefault(s.placeholder, (Counter(), set(), [0], s.category))
+                count[0] += 1
+                files.add(fr.source)
+                if value:
+                    forms[value] += 1
+    out = []
+    for placeholder, (forms, files, count, category) in groups.items():
+        best = max(forms, key=lambda v: (len(v.split()) >= 2, forms[v], len(v))) if forms else "(see review.html)"
+        out.append(names.Suggestion(best, placeholder, count[0], len(files), category))
+    out.sort(key=lambda s: (-s.mentions, s.name.casefold()))
+    return out
+
+
+def _apply_opt_in(results: list[FileResult], left_in: set[str]) -> tuple[int, int]:
+    """Opt-in profiles: take the spans whose placeholder is in ``left_in`` out of the
+    redactions and record them as kept. Returns (occurrences, distinct values).
+
+    A names.txt match is never left in: its line is active.
+    """
+    from redact_local.detect import Kept
+
+    count, distinct = 0, set()
+    for fr in results:
+        for a in _analyses(fr):
+            stay = []
+            for s in a.spans:
+                if s.placeholder in left_in and not s.detector.startswith("names.txt"):
+                    a.kept.append(Kept(s.start, s.end, a.text[s.start:s.end], s.category, LEFT_IN, s.detector))
+                    count += 1
+                    distinct.add(s.placeholder)
+                else:
+                    stay.append(s)
+            a.spans = stay
+    return count, len(distinct)
+
+
 def _open_log(private: Path) -> tuple[Path, logging.Handler]:
     path = private / "run.log"
     handler = logging.FileHandler(path, encoding="utf-8")
@@ -318,10 +383,14 @@ def _open_log(private: Path) -> tuple[Path, logging.Handler]:
 
 def run(
     path: str | os.PathLike, profile_name: str = "client", config: str | os.PathLike | None = None,
-    suggest_names: bool = False,
+    suggest_names: bool = False, convert: bool = False,
 ) -> RunResult:
     """Redact a matter. People the scan finds are added to names.txt, commented out,
-    while names.txt is still the blank template, or always with ``suggest_names``."""
+    while names.txt is still the blank template, or always with ``suggest_names``.
+
+    An opt-in profile lists every value found, on every run, and leaves in the ones whose
+    line the user has seen and left commented out. ``convert`` switches a matter whose
+    names.txt was written before opt-in."""
     matter, scope = matter_paths(path)
     private = matter / PRIVATE
     private.mkdir(exist_ok=True)
@@ -329,7 +398,7 @@ def run(
     _check_out_dir(out_dir, private)
     log_path, handler = _open_log(private)
     try:
-        result = _run(matter, scope, private, out_dir, log_path, profile_name, config, suggest_names)
+        result = _run(matter, scope, private, out_dir, log_path, profile_name, config, suggest_names, convert)
         legacy = legacy_out_dir(matter)
         result.legacy_out = legacy if legacy.is_dir() else None
         drafts = matter / DRAFTS
@@ -340,7 +409,7 @@ def run(
         handler.close()
 
 
-def _run(matter, scope, private, out_dir, log_path, profile_name, config, suggest_names=False) -> RunResult:
+def _run(matter, scope, private, out_dir, log_path, profile_name, config, suggest_names=False, convert=False) -> RunResult:
     from redact_local.detect import Engine
     from redact_local.extract import extract
 
@@ -354,8 +423,43 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
         names.write_template(names_path)
     # Only touch names.txt unasked while nobody has edited it.
     suggest = suggest_names or names.is_untouched_template(names_path)
+    # A new matter in a folder named by date and matter ("26.03.14ExampleLease"): the first
+    # word is taken as the client's surname, so the one person sure to be in every file is
+    # redacted from the first run, however the documents spell or case the name.
+    client_seeded = False
+    if names_created and profile.seed_client_from_folder:
+        from redact_local import detect
+
+        surname = names.folder_surname(matter.name)
+        english = detect.english_words(detect._analyzer(profile.spacy_model), profile.spacy_model)
+        if surname and surname.lower() not in english and surname.lower() not in load_common_words(cfg):
+            names.seed_client(names_path, surname)
+            client_seeded = True
     registry = Registry(private / "key.csv")
     names_file = names.parse(names_path, existing=registry.primary)
+
+    # Opt-in: which commented-out lines the user has seen. A matter that was run before
+    # opt-in (a key, a names.txt, no state file) stays all-redacted until --convert: its
+    # commented lines were left that way when that meant "stays redacted".
+    opt_in, legacy_names, pending = profile.opt_in, False, set()
+    names_hash = names.file_hash(names_path)
+    if opt_in:
+        state = names.load_state(names_path)
+        if state is None and (private / "key.csv").is_file() and not names.is_untouched_template(names_path):
+            if convert:
+                state = names.NamesState(unreadable=True)
+            else:
+                opt_in, legacy_names = False, True
+        stored_hash = state.sha256 if state is not None else ""
+        if opt_in:
+            if state is None:
+                pending = set()                               # a new matter: nothing listed yet
+            elif state.unreadable:
+                pending = set(names_file.listed_commented)    # can't tell what was seen: none of it
+            elif names.user_saved(names_path, state):
+                pending = set()
+            else:
+                pending = set(state.pending)
     keep_terms = load_keep_terms(profile, cfg, private)
     # names.txt lines marked "=> KEEP" (not a person) join this matter's keep list.
     seen = {normalize_term(t) for t in keep_terms}
@@ -404,7 +508,28 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
     # People the model found, written into names.txt commented out for the user to confirm.
     # names.txt was parsed above, so this doesn't change what this run redacts.
     suggested, suggest_failed = 0, False
-    if suggest:
+    left_in = (0, 0)
+    if opt_in:
+        # Everything found is listed, so every value is the user's to decide. What this run
+        # adds is pending: redacted until the user saves names.txt.
+        found = _found_values(results, engine.english | engine.common)
+        leave = names_file.listed_commented - pending - names_file.selected
+        left_in = _apply_opt_in(results, leave)
+        pending &= names_file.listed_commented
+        try:
+            if names.file_hash(names_path) != names_hash:
+                # The user saved names.txt while this run worked. Add nothing (they haven't
+                # seen it) and keep the recorded hash, so the next run sees their save.
+                names.save_state(names_path, pending, leave, sha256=stored_hash)
+            else:
+                added = names.append_found(names_path, found, profile.name)
+                suggested = len(added)
+                pending |= set(added)
+                names.save_state(names_path, pending, leave)
+        except (OSError, UnicodeDecodeError):
+            suggest_failed = True
+            log.exception("could not list found values in names.txt")
+    elif suggest:
         try:
             suggested = names.append_suggestions(names_path, _suggest_people(results, engine.english | engine.common), profile.name)
         except (OSError, UnicodeDecodeError):
@@ -476,7 +601,13 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
         log.error("network attempt blocked: module=%s via=%s call=%s target=%s", a["module"], a["via"], a["call"], a["target"])
     summary = _summary(profile, results, skipped, registry, blocked)
     summary["stale_outputs_not_removed"] = stale_left
-    summary["names_txt"] = {"entries": len(names_file.entries), "suggestions_added": suggested}
+    summary["names_txt"] = {
+        "entries": len(names_file.entries), "suggestions_added": suggested,
+        # Opt-in runs: values left in because their line is commented out, and listed values
+        # still redacted until the user saves names.txt. Counts only.
+        "opt_in": opt_in, "predates_opt_in": legacy_names,
+        "left_in": {"occurrences": left_in[0], "values": left_in[1]}, "pending": len(pending),
+    }
     summary_path = out_dir / "_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
@@ -485,7 +616,8 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
         review_path, matter=matter, out_dir=out_dir, profile=profile, files=results,
         skipped=[str(p.relative_to(matter)) for p in skipped],
         names_info={"entries": len(names_file.entries), "created": names_created, "bad_lines": names_file.bad_lines,
-                    "suggested": suggested},
+                    "suggested": suggested, "opt_in": opt_in, "predates_opt_in": legacy_names,
+                    "pending": len(pending)},
         keep_count=len(keep_terms),
         totals={
             "files": summary["files"]["processed"], "skipped": summary["files"]["skipped"],
@@ -502,6 +634,8 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
         names_created=names_created,
         blocked=[{"module": a["module"], "call": a["call"]} for a in blocked],
         names_suggested=suggested, names_suggest_failed=suggest_failed,
+        opt_in=opt_in, legacy_names=legacy_names, left_in=left_in, pending=len(pending),
+        client_seeded=client_seeded,
     )
 
 
@@ -518,10 +652,17 @@ def _header(profile: str, fr: FileResult) -> str:
 
 
 def _prune_empty_dirs(root: Path) -> None:
+    """Remove empty folders under ``root``. One that another program is holding (a sync
+    client right after its files were deleted, an open Explorer window) is left for the
+    next run: an empty folder is harmless, and failing here would stop the run after the
+    earlier outputs were removed and before the new ones are written."""
     for dirpath, _dirs, _files in os.walk(root, topdown=False):
         p = Path(dirpath)
-        if p != root and not any(p.iterdir()):
-            p.rmdir()
+        try:
+            if p != root and not any(p.iterdir()):
+                p.rmdir()
+        except OSError:
+            log.warning("could not remove an empty output folder; left for the next run")
 
 
 def _summary(profile, results: list[FileResult], skipped, registry: Registry, blocked) -> dict:
@@ -538,7 +679,7 @@ def _summary(profile, results: list[FileResult], skipped, registry: Registry, bl
                 by_cat["NAMES.TXT" if s.category == "NAME" else s.category] += 1
                 distinct.add(s.placeholder)
             keep_hits += len(a.keep_hits)
-            kept += sum(1 for k in a.kept if not k.reason.startswith("policy"))
+            kept += sum(1 for k in a.kept if not k.reason.startswith("policy") and k.reason != LEFT_IN)
             protected += len(a.protected)
             misses += len(a.misses)
             miss_levels.update(m[4] for m in a.misses)

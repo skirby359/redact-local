@@ -256,6 +256,10 @@ def vins_near_label(text: str) -> Iterator[tuple[int, int, str, str]]:
         start, end = _label_window(text, lab.start(), lab.end())
         for m in _VIN_LIKE.finditer(text, start, end):
             chars = m.group(0).replace(" ", "")
+            # A title prints the owner's address beside the VIN; run together by OCR it has a
+            # VIN's length ("1234FAKEWOODPLUNIT5", "SEATTLEWA98105"). That is an address.
+            if CAPS_GLUED_ADDRESS_RE.fullmatch(chars) or _GLUED_CITY_ZIP.fullmatch(chars):
+                continue
             if (13 <= len(chars) <= 18 and any(c.isdigit() for c in chars)
                     and sum(c.isalpha() for c in chars) >= 4 and not lab.start() <= m.start() < lab.end()):
                 yield m.start(), m.end(), "VIN", "regex:vin-near-label"
@@ -339,6 +343,32 @@ def form_fields(text: str, ocr: list[tuple[int, int]]) -> Iterator[tuple[int, in
         low = label.lower()
         category = "ADDRESS" if ("address" in low or low.startswith("street")) else "PERSON"
         yield m.start("rest"), m.end("rest"), category, f"form label ({' '.join(label.split())})"
+
+
+# ── Addresses OCR ran together in capitals ─────────────────────────────────
+
+# A printed title or registration, OCR'd, can lose every space: "1234FAKEWOODPLUNIT5
+# SEATTLEWA98105-4321". In capitals there are no word breaks to go by, so this is only
+# tried inside OCR'd text, the street name must be letters only, and the suffix must end
+# the run (or be followed by a unit number).
+_CAPS_SUFFIX = "|".join(sorted({s.upper() for s in _SUFFIXES}, key=len, reverse=True))
+CAPS_GLUED_ADDRESS_RE = re.compile(
+    rf"(?<![A-Za-z0-9])\d{{2,6}}(?:NE|NW|SE|SW|[NSEW])??[A-Z]{{3,20}}?(?:{_CAPS_SUFFIX})"
+    rf"(?:(?:NE|NW|SE|SW|[NSEW])(?![A-Za-z]))?"
+    rf"(?:(?:UNIT|APT|APARTMENT|STE|SUITE|RM|ROOM|#)#?[A-Z0-9-]{{1,6}})?(?![A-Za-z0-9])"
+)
+_STATE2 = r"(?:A[LKZR]|C[AOT]|D[EC]|FL|GA|HI|I[ADLN]|K[SY]|LA|M[EDAINSOT]|N[EVHJMYCD]|O[HKR]|PA|RI|S[CD]|T[NX]|UT|V[TA]|W[AVIY])"
+# "SEATTLEWA98105-4321": the city glued to the state and a ZIP+4. The ZIP+4 goes.
+CAPS_GLUED_ZIP4_RE = re.compile(rf"(?<=[A-Z]{{3}}){_STATE2}(?P<zip>\d{{5}}-\d{{4}})(?![\d-])")
+_GLUED_CITY_ZIP = re.compile(rf"[A-Z]{{3,}}{_STATE2}\d{{5}}")
+
+
+def capitals_addresses(text: str, ocr: list[tuple[int, int]]) -> Iterator[tuple[int, int, str, str]]:
+    for start, end in ocr:
+        for m in CAPS_GLUED_ADDRESS_RE.finditer(text, start, end):
+            yield m.start(), m.end(), "ADDRESS", "regex:street-address (capitals, run together)"
+        for m in CAPS_GLUED_ZIP4_RE.finditer(text, start, end):
+            yield m.start("zip"), m.end("zip"), "ADDRESS", "regex:zip+4 (run together)"
 
 
 # ── Leftover long numbers (for "possible misses", not redacted) ────────────

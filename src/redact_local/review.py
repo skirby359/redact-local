@@ -14,6 +14,8 @@ from pathlib import Path
 
 from redact_local import build
 
+LEFT_IN = "names.txt: left in"   # pipeline.LEFT_IN (pipeline imports this module)
+
 CSS = """
 body{font:14px/1.45 system-ui,Segoe UI,sans-serif;margin:24px auto;max-width:1200px;padding:0 16px;color:#1d1d1f}
 h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:28px 0 8px;border-bottom:1px solid #ddd;padding-bottom:4px}
@@ -143,7 +145,14 @@ def write(path: Path, *, matter: Path, out_dir: Path, profile, files: list, skip
 
     suggested = names_info.get("suggested", 0)
     found = f"{suggested} {'person' if suggested == 1 else 'people'} the scan found"
-    if names_info.get("created"):
+    opt_in = bool(names_info.get("opt_in"))
+    pending = names_info.get("pending", 0)
+    left_rows = [r for r in kept_rows if r[2] == _e(LEFT_IN)]
+    kept_rows = [r for r in kept_rows if r[2] != _e(LEFT_IN)]
+    if opt_in:
+        created = (f" ({suggested} value(s) the scan found were just listed, commented out)" if suggested else "")
+        created += (f"; {pending} listed value(s) are redacted until you change and save names.txt" if pending else "")
+    elif names_info.get("created"):
         created = (f" (just created, listing {found}, commented out; uncomment the real ones and rerun)"
                    if suggested else " (template just created; fill it in and rerun)")
     elif suggested:
@@ -155,8 +164,34 @@ def write(path: Path, *, matter: Path, out_dir: Path, profile, files: list, skip
         + created
         + (f", {names_info['bad_lines']} line(s) not understood" if names_info.get("bad_lines") else "")
     )
+    if names_info.get("predates_opt_in"):
+        names_line += " (written before opt-in: every detection is still redacted; rerun with --convert to switch)"
     n = totals.get("attachments_failed")
     attached_failed = f"{n} attached file(s) could not be read · " if n else ""
+    if opt_in:
+        step_one = (
+            "<li><b>Choose what to redact</b>: <code>_redact\\names.txt</code> lists every value the scan found, "
+            "commented out (<code># Jane Example =&gt;</code>). Delete the <code>#</code> in front of each one to "
+            "redact; for a person you can type a role after <code>=&gt;</code> "
+            "(<code>Jane Example =&gt; CLIENT</code>). <b>Every line you leave commented out is left in the "
+            "output</b> once you have changed and saved the file. Until then, and for values a later run adds, "
+            "everything listed stays redacted. Don't delete lines: a deleted value is listed again as new.</li>"
+        )
+        left_section = (
+            f"<h2>Left in: commented out in names.txt ({len(left_rows)})</h2>\n"
+            "<p class=small>The scan found these and you left their lines commented out, so they are in the "
+            "output. Check that none of them should be redacted.</p>\n"
+            + _table(["Value", "Category", "Times", "Where"], [[r[0], r[1], r[3], r[4]] for r in left_rows], {2})
+        )
+    else:
+        step_one = (
+            "<li><b>Confirm the suggested people</b>: <code>_redact\\names.txt</code> lists the people the scan "
+            "found, commented out (<code># Jane Example =&gt;</code>). Delete the <code>#</code> in front of each "
+            "real person, type a role after <code>=&gt;</code> if you want one "
+            "(<code>Jane Example =&gt; CLIENT</code>), and leave or delete the rest. Not a person (a part name, a "
+            "line of work notes)? Make it <code>Dexron VI =&gt; KEEP</code> and the next run leaves it in.</li>"
+        )
+        left_section = ""
     page = f"""<!doctype html>
 <html lang=en><head><meta charset=utf-8>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
@@ -174,11 +209,7 @@ Don't share it, and don't let Claude open it.</p>
 
 <div class=how><b>How to fix things, then rerun:</b>
 <ol>
-<li><b>Confirm the suggested people</b>: <code>_redact\\names.txt</code> lists the people the scan found,
-commented out (<code># Jane Example =&gt;</code>). Delete the <code>#</code> in front of each real person,
-type a role after <code>=&gt;</code> if you want one (<code>Jane Example =&gt; CLIENT</code>), and leave
-or delete the rest. Not a person (a part name, a line of work notes)? Make it
-<code>Dexron VI =&gt; KEEP</code> and the next run leaves it in.</li>
+{step_one}
 <li><b>Something real was left in</b> (see "Possible misses" and the output files): add the person, handle
 or email to <code>_redact\\names.txt</code>, e.g. <code>Jane Example | @jexample =&gt; CLIENT</code>.</li>
 <li><b>Something harmless was redacted</b> (a product, a court, a staff role): add it to
@@ -212,6 +243,8 @@ a name field or a signature line. Read every one.</p>
 
 <h2>Redacted ({len(red_rows)})</h2>
 {_table(["Placeholder", "Original", "Category", "Times", "Detected by", "Where"], red_rows, {3})}
+
+{left_section}
 
 <h2>Kept because of a keep list, citation, or title ({len(kept_rows)})</h2>
 <p class=small>A detector flagged these, but a rule kept them. Check none of them is a private person.</p>
