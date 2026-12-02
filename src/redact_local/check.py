@@ -54,7 +54,7 @@ _BESIDE_NAMES = {
 }
 _SSN = re.compile(r"(?<![\d-])\d{3}-\d{2}-\d{4}(?![\d-])")
 _CARD = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
-_DIGIT_CATEGORIES = {"PHONE", "SSN", "CARD"}
+_DIGIT_CATEGORIES = patterns.DIGIT_CATEGORIES
 
 
 @dataclass
@@ -174,16 +174,7 @@ class _Doc:
 
 
 def _value_regex(value: str, category: str) -> re.Pattern | None:
-    if category in _DIGIT_CATEGORIES:
-        digits = re.sub(r"\D", "", value)
-        if len(digits) < 7:
-            return None
-        return re.compile(r"(?<!\d)" + r"[\s().-]{0,3}".join(digits) + r"(?!\d)")
-    tokens = re.findall(r"[^\W_]+", value)
-    if not tokens or sum(len(t) for t in tokens) < 3:
-        return None
-    body = r"[\W_]{0,3}".join(re.escape(t) for t in tokens)
-    return re.compile(rf"(?<![^\W_]){body}(?![^\W_])", re.I)
+    return patterns.known_value_regex(value, category)
 
 
 def _capitalized(s: str) -> bool:

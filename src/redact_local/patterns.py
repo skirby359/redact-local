@@ -380,3 +380,26 @@ def long_numbers(text: str) -> Iterator[tuple[int, int]]:
     for m in LONG_NUMBER_RE.finditer(text):
         if sum(c.isdigit() for c in m.group(0)) >= 6:
             yield m.start(), m.end()
+
+
+# ── A value already known, wherever and however it is written ──────────────
+
+DIGIT_CATEGORIES = frozenset({"PHONE", "SSN", "CARD"})
+
+
+def known_value_regex(value: str, category: str, min_chars: int = 3) -> re.Pattern | None:
+    """Every copy of a known value: any case, up to three punctuation or space characters
+    between its words. "1234 Fakewood Ave NE" also finds "1234 FAKEWOOD AVE. NE" and
+    "1234 fakewood ave ne". A phone, SSN or card number matches on its digits. None for a
+    value too short to look for: fewer than seven digits, or fewer than ``min_chars``
+    letters and digits."""
+    if category in DIGIT_CATEGORIES:
+        digits = re.sub(r"\D", "", value)
+        if len(digits) < 7:
+            return None
+        return re.compile(r"(?<!\d)" + r"[\s().-]{0,3}".join(digits) + r"(?!\d)")
+    tokens = re.findall(r"[^\W_]+", value)
+    if not tokens or sum(len(t) for t in tokens) < min_chars:
+        return None
+    body = r"[\W_]{0,3}".join(re.escape(t) for t in tokens)
+    return re.compile(rf"(?<![^\W_]){body}(?![^\W_])", re.I)

@@ -35,7 +35,7 @@ from dataclasses import dataclass, field  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 from pathlib import Path  # noqa: E402
 
-from redact_local import __version__, build, names, review  # noqa: E402
+from redact_local import __version__, build, names, patterns, review  # noqa: E402
 from redact_local.config import config_dir, load_common_words, load_keep_terms, load_profile, normalize_term  # noqa: E402
 from redact_local.errors import SafeError  # noqa: E402
 from redact_local.placeholders import Registry  # noqa: E402
@@ -370,6 +370,80 @@ def _apply_opt_in(results: list[FileResult], left_in: set[str]) -> tuple[int, in
     return count, len(distinct)
 
 
+# Identifier categories whose every copy is redacted once one copy is. Not the model's PLACE,
+# ORG, DATE and GROUP guesses: short, common words that would go everywhere.
+_SPREAD = frozenset({"EMAIL", "PHONE", "HANDLE", "SSN", "DRIVER-LICENSE", "CARD", "IBAN", "IP",
+                     "ADDRESS", "DOB", "TICKET", "VIN", "PLATE"})
+KNOWN_COPY = "known value (another copy)"   # Span.detector of a copy _redact_known_identifiers adds
+
+
+def _identifier_regex(value: str, category: str) -> re.Pattern | None:
+    v = value.strip()
+    if category == "EMAIL":
+        return re.compile(rf"(?<![\w.+-]){re.escape(v)}(?![\w-]|\.\w)", re.I) if "@" in v else None
+    if category == "HANDLE":
+        # Only with its @: a bare handle can be an ordinary word.
+        bare = v.lstrip("@＠")
+        return re.compile(rf"(?<![\w@＠])[@＠]{re.escape(bare)}(?![\w@＠])", re.I) if len(bare) >= 3 else None
+    return patterns.known_value_regex(v, category, min_chars=5)
+
+
+def _redact_known_identifiers(results: list[FileResult], registry: Registry, names_file: names.NamesFile,
+                              left_in: set[str]) -> int:
+    """Redact every copy of an identifier this run redacts somewhere, as the same placeholder.
+
+    The detectors decide copy by copy, so a copy written differently ("1234 fakewood ave ne"
+    beside "1234 Fakewood Ave NE") could stay in the output, and an identifier line in
+    names.txt builds no matcher of its own. Each spelling in the key, and each form on an
+    active identifier line, is looked for whole, in any case and with any punctuation between
+    its words. A copy that overlaps a redaction, a keep-list term, a protected citation or a
+    value left in is not touched. Returns the number of copies added."""
+    from redact_local.detect import Span
+
+    phs = {s.placeholder for fr in results for a in _analyses(fr) for s in a.spans
+           if s.placeholder and names.is_identifier(s.placeholder)}
+    phs |= {ph for ph in names_file.identifier_forms if ph in registry.rows}
+    matchers = []
+    for ph in sorted(phs - left_in):
+        cat = registry.category.get(ph, "")
+        if cat not in _SPREAD:
+            continue
+        forms = {*registry.rows.get(ph, {}), *names_file.identifier_forms.get(ph, [])}
+        for form in sorted(forms, key=len, reverse=True):
+            rx = _identifier_regex(form, cat)
+            if rx is not None:
+                matchers.append((rx, ph, cat))
+    added = 0
+    for fr in results:
+        if fr.analysis is None:          # failed: no output to redact
+            continue
+        for a in _analyses(fr):
+            # Blocks any overlap: a redaction, a protected citation, a value left in, an
+            # official's details. A keep-list term blocks only a copy it covers whole, as it
+            # does for the detectors ("NE" on the keep list doesn't save "1234 Fakewood Ave NE").
+            # The model's guesses this profile doesn't redact block nothing.
+            taken = [(s.start, s.end) for s in a.spans] + [(p[0], p[1]) for p in a.protected]
+            taken += [(k.start, k.end) for k in a.kept if not k.reason.startswith(("policy", "keep list"))]
+            covers = [(h[0], h[1]) for h in a.keep_hits]
+            covers += [(k.start, k.end) for k in a.kept if k.reason.startswith("keep list")]
+            new = []
+            for rx, ph, cat in matchers:
+                for m in rx.finditer(a.text):
+                    s0, s1 = m.span()
+                    if any(s0 < t1 and t0 < s1 for t0, t1 in taken) or any(c0 <= s0 and s1 <= c1 for c0, c1 in covers):
+                        continue
+                    taken.append((s0, s1))
+                    new.append(Span(s0, s1, cat, KNOWN_COPY, f"KNOWN|{ph}", value=m.group(0), placeholder=ph))
+            if new:
+                def hit(x0, x1):
+                    return any(x0 < s.end and s.start < x1 for s in new)
+                a.spans = sorted([*a.spans, *new], key=lambda s: s.start)
+                a.misses = [x for x in a.misses if not hit(x[0], x[1])]
+                a.kept = [k for k in a.kept if not (k.reason.startswith("policy") and hit(k.start, k.end))]
+                added += len(new)
+    return added
+
+
 def _open_log(private: Path) -> tuple[Path, logging.Handler]:
     path = private / "run.log"
     handler = logging.FileHandler(path, encoding="utf-8")
@@ -509,6 +583,7 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
     # names.txt was parsed above, so this doesn't change what this run redacts.
     suggested, suggest_failed = 0, False
     left_in = (0, 0)
+    leave: set[str] = set()
     if opt_in:
         # Everything found is listed, so every value is the user's to decide. What this run
         # adds is pending: redacted until the user saves names.txt.
@@ -535,6 +610,10 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
         except (OSError, UnicodeDecodeError):
             suggest_failed = True
             log.exception("could not add suggestions to names.txt")
+
+    # Every other copy of an identifier redacted somewhere, in any file and any case. After
+    # the values left in are taken out, so none of those is spread.
+    known_copies = _redact_known_identifiers(results, registry, names_file, leave)
 
     # Pass 3: write outputs. key.csv and the manifest are saved even if this
     # pass fails partway, so restore works and the next run can clean up.
@@ -600,6 +679,7 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
     for a in blocked:
         log.error("network attempt blocked: module=%s via=%s call=%s target=%s", a["module"], a["via"], a["call"], a["target"])
     summary = _summary(profile, results, skipped, registry, blocked)
+    summary["redactions"]["other_copies"] = known_copies
     summary["stale_outputs_not_removed"] = stale_left
     summary["names_txt"] = {
         "entries": len(names_file.entries), "suggestions_added": suggested,
