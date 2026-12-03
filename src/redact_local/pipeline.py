@@ -30,12 +30,13 @@ import json  # noqa: E402
 import logging  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
+import uuid  # noqa: E402
 from collections import Counter  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 from pathlib import Path  # noqa: E402
 
-from redact_local import __version__, build, names, review  # noqa: E402
+from redact_local import __version__, build, copies, names, review  # noqa: E402
 from redact_local.config import config_dir, load_common_words, load_keep_terms, load_profile, normalize_term  # noqa: E402
 from redact_local.errors import SafeError  # noqa: E402
 from redact_local.placeholders import Registry  # noqa: E402
@@ -60,6 +61,7 @@ class FileResult:
     name_analyses: list = field(default_factory=list)
     output: str | None = None       # output path relative to the output folder
     error: str | None = None        # private: shown in review.html only
+    copy: object = None             # copies.CopyResult, when a redacted copy was attempted
 
 
 @dataclass
@@ -84,6 +86,7 @@ class RunResult:
     client_seeded: bool = False       # an active CLIENT line was added from the matter folder's name
     legacy_out: Path | None = None    # an older "<matter> - redacted" folder, left alone
     drafts_dir: Path | None = None    # <matter>\_drafts, when present: not read as input
+    copies: bool = True               # redacted copies in the original format were made
 
 
 def is_output_dir(p: Path) -> bool:
@@ -383,7 +386,7 @@ def _open_log(private: Path) -> tuple[Path, logging.Handler]:
 
 def run(
     path: str | os.PathLike, profile_name: str = "client", config: str | os.PathLike | None = None,
-    suggest_names: bool = False, convert: bool = False,
+    suggest_names: bool = False, convert: bool = False, copies: bool = True,
 ) -> RunResult:
     """Redact a matter. People the scan finds are added to names.txt, commented out,
     while names.txt is still the blank template, or always with ``suggest_names``.
@@ -398,7 +401,8 @@ def run(
     _check_out_dir(out_dir, private)
     log_path, handler = _open_log(private)
     try:
-        result = _run(matter, scope, private, out_dir, log_path, profile_name, config, suggest_names, convert)
+        result = _run(matter, scope, private, out_dir, log_path, profile_name, config, suggest_names, convert,
+                      copies)
         legacy = legacy_out_dir(matter)
         result.legacy_out = legacy if legacy.is_dir() else None
         drafts = matter / DRAFTS
@@ -409,7 +413,8 @@ def run(
         handler.close()
 
 
-def _run(matter, scope, private, out_dir, log_path, profile_name, config, suggest_names=False, convert=False) -> RunResult:
+def _run(matter, scope, private, out_dir, log_path, profile_name, config, suggest_names=False, convert=False,
+         make_copies=True) -> RunResult:
     from redact_local.detect import Engine
     from redact_local.extract import extract
 
@@ -541,6 +546,8 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
     out_dir.mkdir(exist_ok=True)
     manifest_path = private / "manifest.json"
     manifest: dict[str, str] = {}
+    copies_made: dict[str, str] = {}     # source -> redacted copy, relative to the output folder
+    publish_names: dict[str, list[str]] = {}   # source -> name parts for publish (see publish.py)
     if manifest_path.is_file():
         try:
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -548,6 +555,8 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
             # which this run doesn't touch.
             if data.get("out_dir") == OUT_NAME:
                 manifest = data.get("outputs", {})
+                copies_made = data.get("copies", {})
+                publish_names = data.get("publish_names", {})
         except (ValueError, AttributeError):
             manifest = {}
     stale_left = 0
@@ -555,20 +564,22 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
         # Remove this scope's previous outputs: a rerun may name them differently
         # (a name newly added to names.txt), and the old name must not linger.
         out_root = out_dir.resolve()
-        for source, rel in list(manifest.items()):
-            if not _in_scope(source, scope_rel):
-                continue
-            target = (out_dir / rel).resolve()
-            try:
-                if target.is_file() and out_root in target.parents:
-                    target.unlink()
-                del manifest[source]
-            except OSError:
-                stale_left += 1
-                log.exception("could not remove an earlier output: %s", rel)
+        for table in (manifest, copies_made):
+            for source, rel in list(table.items()):
+                if not _in_scope(source, scope_rel):
+                    continue
+                target = (out_dir / rel).resolve()
+                try:
+                    if target.is_file() and out_root in target.parents:
+                        target.unlink()
+                    del table[source]
+                    publish_names.pop(source, None)
+                except OSError:
+                    stale_left += 1
+                    log.exception("could not remove an earlier output: %s", rel)
         _prune_empty_dirs(out_dir)
 
-        used = {v.casefold() for v in manifest.values()}
+        used = {v.casefold() for v in [*manifest.values(), *copies_made.values()]}
         for fr in results:
             if fr.analysis is None:
                 continue
@@ -592,15 +603,29 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
             used.add(str(candidate).casefold())
             fr.output = str(candidate)
             manifest[fr.source] = fr.output
+            publish_names[fr.source] = _publish_parts(fr, parts)
+            kind = copies.FORMATS.get(fr.path.suffix.lower())
+            if make_copies and kind in profile.copies and fr.error is None:
+                copy_rel = Path(str(candidate)[: -len(".txt")])
+                fr.copy = copies.make_copy(fr.path, out_dir / copy_rel, fr.extracted, fr.analysis,
+                                           engine.english | engine.common)
+                if fr.copy.status == "written":
+                    used.add(str(copy_rel).casefold())
+                    copies_made[fr.source] = str(copy_rel)
     finally:
         registry.save()
-        manifest_path.write_text(json.dumps({"out_dir": OUT_NAME, "outputs": manifest}, indent=1), encoding="utf-8")
+        manifest_path.write_text(json.dumps({
+            "out_dir": OUT_NAME, "outputs": manifest, "copies": copies_made, "publish_names": publish_names,
+            # names.txt as this run left it: publish refuses if it has changed since.
+            "names_sha256": names.file_hash(names_path), "build": build(),
+        }, indent=1), encoding="utf-8")
 
     blocked = netguard.attempts()
     for a in blocked:
         log.error("network attempt blocked: module=%s via=%s call=%s target=%s", a["module"], a["via"], a["call"], a["target"])
     summary = _summary(profile, results, skipped, registry, blocked)
     summary["stale_outputs_not_removed"] = stale_left
+    summary["copies"] = _copies_summary(results, make_copies)
     summary["names_txt"] = {
         "entries": len(names_file.entries), "suggestions_added": suggested,
         # Opt-in runs: values left in because their line is commented out, and listed values
@@ -635,8 +660,37 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
         blocked=[{"module": a["module"], "call": a["call"]} for a in blocked],
         names_suggested=suggested, names_suggest_failed=suggest_failed,
         opt_in=opt_in, legacy_names=legacy_names, left_in=left_in, pending=len(pending),
-        client_seeded=client_seeded,
+        client_seeded=client_seeded, copies=make_copies,
     )
+
+
+def _publish_parts(fr: FileResult, rendered: list[str]) -> list[str]:
+    """Folder and file-name parts for ``publish``: each part as the original has it, unless
+    the part itself held a redacted value, in which case its redacted form."""
+    rel = Path(fr.source)
+    original = [*rel.parent.parts, rel.stem]
+    return [r if a.spans else o for o, r, a in zip(original, rendered, fr.name_analyses)]
+
+
+def _copies_summary(results: list[FileResult], made: bool) -> dict:
+    """Counts only."""
+    done = [fr.copy for fr in results if fr.copy is not None]
+    written = [c for c in done if c.status == "written"]
+    by_type = Counter(copies.FORMATS[fr.path.suffix.lower()] for fr in results
+                      if fr.copy is not None and fr.copy.status == "written")
+    return {
+        "enabled": made,
+        "written": len(written),
+        "by_type": dict(sorted(by_type.items())),
+        "withheld": sum(1 for c in done if c.status == "withheld"),
+        "not_made": sum(1 for c in done if c.status == "not made"),
+        "failed": sum(1 for c in done if c.status == "failed"),
+        "values_replaced": sum(c.replaced for c in written),
+        "boxes": sum(c.boxes for c in written),
+        "pictures": sum(c.pictures for c in written),
+        "pictures_boxed": sum(c.pictures_boxed for c in written),
+        "metadata_fields_cleared": sum(c.metadata for c in written),
+    }
 
 
 def _header(profile: str, fr: FileResult) -> str:
@@ -690,6 +744,9 @@ def _summary(profile, results: list[FileResult], skipped, registry: Registry, bl
         "profile": profile.name,
         "spacy_model": profile.spacy_model,
         "run_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        # A new id every run, so check's fingerprint of the output folder (which publish
+        # compares) changes with every rerun, even one that writes the same files.
+        "run_id": uuid.uuid4().hex,
         "files": {
             "processed": len(ok),
             "by_type": dict(sorted(by_type.items())),

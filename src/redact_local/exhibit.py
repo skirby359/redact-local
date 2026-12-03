@@ -186,13 +186,13 @@ def _ocr_lines(rgb) -> list[tuple[float, float, float, float, str]]:
 
 def _ocr_boxes(lines, finder: _Finder, result: ExhibitResult) -> list[tuple[float, float, float, float]]:
     """Pixel boxes to black out, from OCR lines: the value's share of the line width, padded."""
+    from redact_local.extract import share_box
+
     boxes = []
     for x0, y0, x1, y1, text in lines:
-        n = max(len(text), 1)
-        cw, h = (x1 - x0) / n, y1 - y0
         for a, b, cat in finder.find(text):
             ha, hb, mode = finder.hidden(text, a, b, cat)
-            boxes.append((x0 + cw * ha - 0.5 * cw, y0 - 0.15 * h, x0 + cw * hb + 0.5 * cw, y1 + 0.15 * h))
+            boxes.append(share_box(x0, y0, x1, y1, len(text), ha, hb))
             _count(result, mode)
             result.by_ocr += 1
     return boxes

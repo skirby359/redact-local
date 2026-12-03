@@ -137,6 +137,13 @@ def write(path: Path, *, matter: Path, out_dir: Path, profile, files: list, skip
                     bits.append(f"{ex.ocr_regions} picture(s) OCR'd")
                 if ex.images_unread:
                     bits.append(f"{ex.images_unread} picture(s) could not be read")
+            cp = getattr(f, "copy", None)
+            if cp is not None:
+                if cp.status == "written":
+                    bits.append(f"redacted copy written ({cp.replaced} value(s) replaced, {cp.boxes} box(es) on "
+                                f"{cp.pictures_boxed} of {cp.pictures} picture(s), {cp.metadata} metadata field(s) cleared)")
+                else:
+                    bits.append(f"redacted copy {cp.status}: {cp.reason}")
             detail = _e("; ".join(bits))
             if ex.notes:
                 detail += "<br><span class=small>" + "<br>".join(_e(n) for n in ex.notes) + "</span>"

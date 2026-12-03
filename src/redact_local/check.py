@@ -2,7 +2,9 @@
 
     redact-local check <matter>
 
-Reads the matter's redacted output, ``key.csv`` and ``names.txt`` and looks for:
+Reads the matter's redacted output, ``key.csv`` and ``names.txt`` and looks for the
+following. The redacted copies (Word, PDF, images) are read the way a run reads an original
+(text layer and OCR), and their metadata is searched too, as "<file> [metadata]".
 
 1. Known values: a spelling the key holds, or an alias on any names.txt line (commented-out
    suggestions too), still in the output. It was redacted somewhere, so finding it elsewhere
@@ -27,6 +29,7 @@ person's names.txt line without anyone typing it).
 from __future__ import annotations
 
 import bisect
+import hashlib
 import json
 import re
 from collections import defaultdict
@@ -89,6 +92,9 @@ class CheckResult:
     report: Path
     data: Path
     left_in: int = 0         # opt-in: values the run left in on purpose, not reported
+    copies: int = 0          # redacted copies (Word, PDF, images) read back and checked
+    copies_unreadable: int = 0
+    metadata_findings: int = 0   # findings in a copy's metadata
 
     def of(self, kind: str) -> list[Finding]:
         return [f for f in self.findings if f.kind == kind]
@@ -154,9 +160,9 @@ class _Doc:
     """One output file: its text, the same text with placeholders and the header blanked,
     and a line-number lookup."""
 
-    def __init__(self, path: Path, rel: str):
+    def __init__(self, path: Path | None, rel: str, text: str | None = None):
         self.rel = rel
-        self.text = path.read_text(encoding="utf-8", errors="replace")
+        self.text = path.read_text(encoding="utf-8", errors="replace") if text is None else text
         masked = _PH.sub(lambda m: " " * len(m.group(0)), self.text)
         if self.text.startswith("[redact-local "):
             end = self.text.find("\n")
@@ -230,6 +236,8 @@ def run_check(path, config=None) -> CheckResult:
                    load_common_words(cfg), load_keep_terms(profile, cfg, private) + nf.keep)
     registry = Registry(private / "key.csv")
     docs = [_Doc(p, str(p.relative_to(out_dir))) for p in sorted(out_dir.rglob("*.txt"))]
+    copy_docs, unreadable = _copy_docs(out_dir)
+    docs += copy_docs
     person_phs = {ph for ph, cat in registry.category.items()
                   if cat in {"PERSON", "NAME"} and not _CONTACT_SUFFIX.search(ph)}
     lines = _names_lines(names_path, registry)
@@ -404,8 +412,48 @@ def run_check(path, config=None) -> CheckResult:
     for n, f in enumerate(findings, 1):
         f.id = f"F{n}"
     report, data = private / CHECK_TXT, private / CHECK_JSON
-    _write(report, data, matter, docs, findings, skipped)
-    return CheckResult(matter, len(docs), findings, skipped, report, data, left_in=len(left_in))
+    _write(report, data, matter, docs, findings, skipped, fingerprint(out_dir))
+    n_copies = sum(1 for d in copy_docs if not d.rel.endswith(METADATA_SUFFIX))
+    meta = sum(1 for f in findings if any(h.file.endswith(METADATA_SUFFIX) for h in f.hits))
+    return CheckResult(matter, len(docs) - len(copy_docs) + n_copies, findings, skipped, report, data,
+                       left_in=len(left_in), copies=n_copies, copies_unreadable=unreadable, metadata_findings=meta)
+
+
+METADATA_SUFFIX = " [metadata]"
+
+
+def _copy_docs(out_dir: Path) -> tuple[list[_Doc], int]:
+    """The redacted copies, read back as a run reads an original, and their metadata."""
+    from redact_local.copies import FORMATS, metadata_text
+    from redact_local.extract import extract
+    from redact_local.textnorm import normalize_text
+
+    docs, unreadable = [], 0
+    for p in sorted(out_dir.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in FORMATS:
+            continue
+        rel = str(p.relative_to(out_dir))
+        try:
+            docs.append(_Doc(None, rel, extract(p).text))
+        except Exception:
+            import logging
+
+            logging.getLogger("redact_local.check").exception("a redacted copy could not be read back")
+            unreadable += 1
+            continue
+        docs.append(_Doc(None, rel + METADATA_SUFFIX, normalize_text(metadata_text(p))))
+    return docs, unreadable
+
+
+def fingerprint(out_dir: Path) -> str:
+    """One hash over every file in the output folder (names and contents). ``publish``
+    compares it with the one ``check`` recorded, so it only publishes what was checked."""
+    h = hashlib.sha256()
+    for p in sorted(out_dir.rglob("*"), key=lambda q: str(q.relative_to(out_dir)).casefold()):
+        if p.is_file():
+            h.update(str(p.relative_to(out_dir)).replace("\\", "/").casefold().encode("utf-8") + b"\0")
+            h.update(hashlib.sha256(p.read_bytes()).digest())
+    return h.hexdigest()
 
 
 def _luhn(number: str) -> bool:
@@ -427,7 +475,8 @@ _KIND_TEXT = {
 }
 
 
-def _write(report: Path, data: Path, matter: Path, docs, findings: list[Finding], skipped: int) -> None:
+def _write(report: Path, data: Path, matter: Path, docs, findings: list[Finding], skipped: int,
+           output_fingerprint: str = "") -> None:
     lines = [
         f"redact-local {build()} check, {datetime.now():%Y-%m-%d %H:%M}",
         f"Matter: {matter}",
@@ -460,6 +509,7 @@ def _write(report: Path, data: Path, matter: Path, docs, findings: list[Finding]
     report.write_text("\n".join(lines) + "\n", encoding="utf-8")
     data.write_text(json.dumps({
         "build": build(), "matter": str(matter), "at": datetime.now().isoformat(timespec="seconds"),
+        "fingerprint": output_fingerprint,
         "findings": [{"id": f.id, "kind": f.kind, "placeholder": f.placeholder, "names_line": f.names_line,
                       "category": f.category, "value": f.value, "places": len(f.hits)} for f in findings],
     }, indent=1), encoding="utf-8")

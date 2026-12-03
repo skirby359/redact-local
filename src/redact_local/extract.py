@@ -11,9 +11,11 @@
   re-read with the East Slavic model if scripts/fetch_ocr_models.py installed it,
   and counted as unread Cyrillic (flagged for a manual check) if not.
 - TXT/MD: read as text. EML: headers and body; attachments are named, not opened.
-- DOCX: paragraphs, tables, headers and footers (python-docx, if installed). Pictures
-  placed in the file are OCR'd where they sit, so a screenshot pasted into a Word
-  file is read like one on a PDF page.
+- DOCX: every part that holds text (python-docx, if installed): body, tables, content
+  controls, text boxes, every header and footer, footnotes, endnotes and comments, with
+  tracked changes accepted (deleted text left out, inserted text read). Pictures placed in
+  the file are OCR'd where they sit, so a screenshot pasted into a Word file is read like
+  one on a PDF page.
 
 Only text comes out. Images are never copied anywhere.
 """
@@ -80,6 +82,49 @@ class Extracted:
     cyrillic_lines: int = 0        # OCR lines re-read with the Cyrillic model
     cyrillic_unread: int = 0       # OCR lines that look like misread Cyrillic, left as read (no model)
     notes: list[str] = field(default_factory=list)  # private: shown in review.html only
+    # Where OCR read each region, kept in memory so the redacted copy can box what was
+    # redacted without reading the picture again. Never written anywhere.
+    regions: list = field(default_factory=list)
+
+
+def share_box(x0: float, y0: float, x1: float, y1: float, chars: int, lo: int, hi: int) -> tuple[float, float, float, float]:
+    """The box of characters ``lo:hi`` of an OCR item ``chars`` long: their share of its
+    width, padded by half a character each side and 15% of the height above and below.
+    OCR gives a box per item, not per character, so this is an estimate (used by the
+    redacted copies and by ``exhibit``)."""
+    cw, h = (x1 - x0) / max(chars, 1), y1 - y0
+    return x0 + cw * lo - 0.5 * cw, y0 - 0.15 * h, x0 + cw * hi + 0.5 * cw, y1 + 0.15 * h
+
+
+@dataclass
+class OcrLayout:
+    """One OCR read: the text as extraction wrote it, and where each part of it sits."""
+    text: str
+    items: list   # (x0, y0, x1, y1, text) per OCR item, in the OCR'd array's pixels
+    where: list   # (start, end, item) of each item's text in ``text``
+
+    def boxes(self, a: int, b: int) -> list[tuple[float, float, float, float]]:
+        """Pixel boxes covering ``text[a:b]``: for each OCR item it touches, the share of the
+        item's width those characters take, padded by half a character and 15% of the height."""
+        out = []
+        for s0, s1, k in self.where:
+            lo, hi = max(a, s0), min(b, s1)
+            if lo >= hi:
+                continue
+            x0, y0, x1, y1, item = self.items[k]
+            out.append(share_box(x0, y0, x1, y1, len(item), lo - s0, hi - s0))
+        return out
+
+
+@dataclass
+class OcrRegion:
+    kind: str                      # "pdf-page" (scanned page), "pdf-image" (picture on a text page), "image", "picture"
+    layout: OcrLayout
+    page: int = 0                  # PDF page index, or the frame of an image
+    clip: tuple | None = None      # pdf-image: the picture's rectangle on the page
+    size: tuple[int, int] = (0, 0)  # the OCR'd array's width and height
+    scale: float = 1.0             # image and picture: the picture's pixels per OCR'd pixel
+    key: bytes = b""               # picture: sha256 of the picture's bytes in the Word file
 
 
 def _read(src: Path | bytes) -> bytes:
@@ -244,28 +289,47 @@ class _ScriptAwareRecognizer:
         return n, elapse
 
 
-def ocr_array(rgb) -> str:
-    """OCR an RGB numpy array; return lines in reading order."""
+def ocr_layout(rgb) -> OcrLayout:
+    """OCR an RGB numpy array: lines in reading order, and where each piece sits."""
     import numpy as np
 
     bgr = np.ascontiguousarray(rgb[:, :, ::-1])
     result, _ = _ocr_engine()(bgr)
     if not result:
-        return ""
-    items = []
+        return OcrLayout("", [], [])
+    boxes = []
     for box, text, _score in result:
         ys = [p[1] for p in box]
         xs = [p[0] for p in box]
-        items.append((min(ys), max(ys), min(xs), text))
-    items.sort(key=lambda t: ((t[0] + t[1]) / 2, t[2]))
+        boxes.append((min(xs), min(ys), max(xs), max(ys), text))
+    order = sorted(range(len(boxes)), key=lambda k: ((boxes[k][1] + boxes[k][3]) / 2, boxes[k][0]))
     lines: list[dict] = []
-    for top, bottom, left, text in items:
+    for k in order:
+        _x0, top, _x1, bottom, _t = boxes[k]
         mid, height = (top + bottom) / 2, max(1.0, bottom - top)
         if lines and abs(mid - lines[-1]["mid"]) <= max(4.0, 0.45 * height):
-            lines[-1]["items"].append((left, text))
+            lines[-1]["items"].append(k)
         else:
-            lines.append({"mid": mid, "items": [(left, text)]})
-    return "\n".join(" ".join(t for _, t in sorted(line["items"])) for line in lines)
+            lines.append({"mid": mid, "items": [k]})
+    parts, where, pos = [], [], 0
+    for n, line in enumerate(lines):
+        if n:
+            parts.append("\n")
+            pos += 1
+        for m, k in enumerate(sorted(line["items"], key=lambda k: boxes[k][0])):
+            if m:
+                parts.append(" ")
+                pos += 1
+            text = boxes[k][4]
+            parts.append(text)
+            where.append((pos, pos + len(text), k))
+            pos += len(text)
+    return OcrLayout("".join(parts), boxes, where)
+
+
+def ocr_array(rgb) -> str:
+    """OCR an RGB numpy array; return lines in reading order."""
+    return ocr_layout(rgb).text
 
 
 def _pil_to_rgb(img):
@@ -303,17 +367,26 @@ def _pixmap_to_rgb(pix):
 
 # ── per type ───────────────────────────────────────────────────────────────
 
-def _ocr_frames(img) -> tuple[str, int]:
-    """OCR every frame of an open image (a multi-page TIFF, a GIF), up to 50."""
+MAX_FRAMES = 50
+
+
+def _ocr_frames(img, regions: list | None = None, kind: str = "image", key: bytes = b"") -> tuple[str, int]:
+    """OCR every frame of an open image (a multi-page TIFF, a GIF), up to MAX_FRAMES.
+    Each frame's layout is added to ``regions`` when given."""
     from PIL import ImageSequence
 
     parts = []
     frames = 0
     for frame in ImageSequence.Iterator(img):
         frames += 1
-        if frames > 50:
+        if frames > MAX_FRAMES:
             break
-        parts.append(ocr_array(_pil_to_rgb(frame)))
+        rgb = _pil_to_rgb(frame)
+        layout = ocr_layout(rgb)
+        parts.append(layout.text)
+        if regions is not None:
+            regions.append(OcrRegion(kind, layout, page=frames - 1, size=(rgb.shape[1], rgb.shape[0]),
+                                     scale=frame.width / max(rgb.shape[1], 1), key=key))
     return "\n\n".join(p for p in parts if p), frames
 
 
@@ -324,11 +397,12 @@ def _image(src: Path | bytes) -> Extracted:
         img = Image.open(io.BytesIO(_read(src)))
     except (UnidentifiedImageError, OSError):
         raise SafeError("An image file could not be opened.") from None
+    regions: list = []
     with img:
-        text, frames = _ocr_frames(img)
+        text, frames = _ocr_frames(img, regions)
     # Marked like an OCR'd PDF page, so the OCR-only rules (form labels, misspelled names) apply.
     ex = Extracted(text="[OCR]\n" + text if text.strip() else "", kind="image", pages=frames, ocr_pages=frames,
-                   images_ocr=1)
+                   images_ocr=1, regions=regions)
     if not ex.text.strip():
         ex.notes.append("OCR found no text.")
     return ex
@@ -366,14 +440,22 @@ def _pdf(src: Path | bytes, depth: int = 0, budget: list[int] | None = None) -> 
                         rect = rect & page.rect
                         if rect.is_empty or abs(rect.width * rect.height) / page_area < REGION_MIN_SHARE:
                             continue
-                        found = ocr_array(_pixmap_to_rgb(
-                            page.get_pixmap(dpi=_ocr_dpi(rect, REGION_DPI), clip=rect, alpha=False)))
+                        rgb = _pixmap_to_rgb(page.get_pixmap(dpi=_ocr_dpi(rect, REGION_DPI), clip=rect, alpha=False))
+                        layout = ocr_layout(rgb)
+                        found = layout.text
+                        if depth == 0:
+                            ex.regions.append(OcrRegion("pdf-image", layout, page=i - 1, clip=tuple(rect),
+                                                        size=(rgb.shape[1], rgb.shape[0])))
                         if found.strip():
                             ex.ocr_regions += 1
                             chunk.append("[text in embedded image]\n" + found)
             else:
                 ex.ocr_pages += 1
-                found = ocr_array(_pixmap_to_rgb(page.get_pixmap(dpi=_ocr_dpi(page.rect, PAGE_DPI), alpha=False)))
+                rgb = _pixmap_to_rgb(page.get_pixmap(dpi=_ocr_dpi(page.rect, PAGE_DPI), alpha=False))
+                layout = ocr_layout(rgb)
+                found = layout.text
+                if depth == 0:
+                    ex.regions.append(OcrRegion("pdf-page", layout, page=i - 1, size=(rgb.shape[1], rgb.shape[0])))
                 chunk.append("[OCR]\n" + found if found.strip() else "[OCR found no text on this page]")
             parts.append("\n".join(chunk))
         try:
@@ -614,8 +696,11 @@ class _DocxPictures:
     def under(self, element, part) -> list[str]:
         """Marked text of the pictures under an XML element, in document order."""
         out = []
+        from redact_local.docxml import TXBX, iter_skip
+
         here: set[bytes] = set()   # a drawing and its fallback copy are one picture
-        for el in element.iter(_DML_BLIP, _VML_IMAGEDATA):
+        # Pictures inside a text box belong to the text box's own paragraphs.
+        for el in iter_skip(element, {_DML_BLIP, _VML_IMAGEDATA}, {TXBX}):
             rid = el.get(_REL_NS + "embed") or el.get(_REL_NS + "id")
             if not rid:
                 if el.get(_REL_NS + "link"):
@@ -639,10 +724,10 @@ class _DocxPictures:
         blob = rel.target_part.blob
         key = hashlib.sha256(blob).digest()
         if key not in self.cache:
-            self.cache[key] = self._ocr(blob)
+            self.cache[key] = self._ocr(blob, key)
         return key, self.cache[key]
 
-    def _ocr(self, blob: bytes) -> str:
+    def _ocr(self, blob: bytes, key: bytes = b"") -> str:
         from PIL import Image
 
         try:
@@ -657,7 +742,7 @@ class _DocxPictures:
                     self.over_limit += 1
                     return ""
                 self.read_count += 1
-                text, _frames = _ocr_frames(img)
+                text, _frames = _ocr_frames(img, self.ex.regions, "picture", key)
         except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
             # An old vector picture with no renderer here (EMF and WMF outside Windows), a damaged
             # picture, or one too large to open. OCR engine errors are not caught: the file fails.
@@ -676,43 +761,90 @@ def _docx(src: Path | bytes) -> Extracted:
         from docx.opc.constants import RELATIONSHIP_TYPE as RT
     except ImportError:
         raise SafeError("python-docx is not installed; DOCX files are skipped.") from None
+    from redact_local import docxml as dx
+
     try:
         d = docx.Document(io.BytesIO(_read(src)))
     except Exception:
         raise SafeError("A DOCX file could not be opened.") from None
     ex = Extracted(text="", kind="docx")
     pictures = _DocxPictures(ex)
-    parts: list[str] = []
-    edge_parts = {}   # header and footer parts, each with its own pictures
+    out: list[str] = []
+    seen_boxes: set[int] = set()
 
-    def paragraph(para, part, keep_blank: bool) -> None:
-        if keep_blank or para.text.strip():
-            parts.append(para.text)
-        parts.extend(pictures.under(para._p, part))
+    def stories(reltype: str) -> list:
+        found = {}
+        for rel in d.part.rels.values():
+            if rel.reltype == reltype and not rel.is_external:
+                found.setdefault(str(rel.target_part.partname), rel.target_part)
+        return [found[k] for k in sorted(found)]
 
-    for section in d.sections:
-        edge_parts[id(section.header.part)] = section.header.part
-        for para in section.header.paragraphs:
-            paragraph(para, section.header.part, keep_blank=False)
-    for para in d.paragraphs:
-        paragraph(para, d.part, keep_blank=True)
-    for table in d.tables:
-        for row in table.rows:
-            parts.append(" | ".join(cell.text for cell in row.cells))
-            parts.extend(pictures.under(row._tr, d.part))
-    for section in d.sections:
-        edge_parts[id(section.footer.part)] = section.footer.part
-        for para in section.footer.paragraphs:
-            paragraph(para, section.footer.part, keep_blank=False)
-    # Pictures the passes above don't reach (in a table inside a header, say) go at the end.
-    for part in (d.part, *edge_parts.values()):
+    headers, footers = stories(RT.HEADER), stories(RT.FOOTER)
+    notes = [(label, part) for label, reltype in (("footnotes", RT.FOOTNOTES), ("endnotes", RT.ENDNOTES),
+                                                  ("comments", RT.COMMENTS)) for part in stories(reltype)]
+    every = [d.part, *headers, *footers, *(part for _l, part in notes)]
+    roots = {id(part): docx_root(part) for part in every}
+    for root in roots.values():
+        dx.accept_revisions(root)
+
+    def paragraph(p, part, keep_blank: bool) -> None:
+        text = dx.paragraph_text(p)
+        if keep_blank or text.strip():
+            out.append(text)
+        out.extend(pictures.under(p, part))
+        boxes(p, part)
+
+    def boxes(el, part) -> None:
+        for box in dx.text_boxes(el):
+            if id(box) not in seen_boxes:
+                seen_boxes.add(id(box))
+                out.append("[text box]")
+                blocks(box, part, keep_blank=False)
+
+    def table(tbl, part) -> None:
+        for tr in dx.iter_skip(tbl, dx.TR, {dx.TXBX, dx.TBL}):
+            cells = []
+            for tc in dx.iter_skip(tr, dx.TC, {dx.TXBX, dx.TBL}):
+                cells.append("\n".join(dx.paragraph_text(p) for p in dx.iter_skip(tc, dx.P, {dx.TXBX, dx.TBL})))
+            out.append(" | ".join(cells))
+            out.extend(pictures.under(tr, part))
+            boxes(tr, part)
+            for inner in dx.iter_skip(tr, dx.TBL, {dx.TXBX}):
+                table(inner, part)
+
+    def blocks(container, part, keep_blank: bool) -> None:
+        for child in container:
+            tag = child.tag
+            if tag == dx.P:
+                paragraph(child, part, keep_blank)
+            elif tag == dx.TBL:
+                table(child, part)
+            elif tag in (dx.SDT, dx.SDT_CONTENT, dx.CUSTOM_XML):
+                blocks(child, part, keep_blank)
+
+    for part in headers:
+        blocks(roots[id(part)], part, keep_blank=False)
+    body = roots[id(d.part)].find(dx.w("body"))
+    if body is not None:
+        blocks(body, d.part, keep_blank=True)
+    for part in footers:
+        blocks(roots[id(part)], part, keep_blank=False)
+    for label, part in notes:
+        start = len(out)
+        for note in roots[id(part)]:
+            if note.get(dx.w("type")) in ("separator", "continuationSeparator", "continuationNotice"):
+                continue
+            blocks(note, part, keep_blank=False)
+        if len(out) > start:
+            out.insert(start, f"[{label}]")
+    # Pictures the passes above don't reach go at the end.
+    for part in every:
         for rid, rel in part.rels.items():
             if rel.reltype == RT.IMAGE and (id(part), rid) not in pictures.placed:
                 _key, text = pictures.read(part, rid)
                 if text:
-                    parts.append("[text in embedded image]\n" + text)
-    ex.text = "\n".join(parts)
-    ex.notes.append("DOCX: footnotes, comments and text boxes are not extracted.")
+                    out.append("[text in embedded image]\n" + text)
+    ex.text = "\n".join(out)
     if ex.images_unread:
         ex.notes.append(
             f"{ex.images_unread} picture(s) in this file could not be read (an old vector format such as EMF or "
@@ -722,6 +854,31 @@ def _docx(src: Path | bytes) -> Extracted:
     if pictures.over_limit:
         ex.notes.append(f"{pictures.over_limit} picture(s) past the first {MAX_DOCX_PICTURES} were not read.")
     return ex
+
+
+def docx_root(part):
+    """The XML of a part of a Word file. python-docx parses the parts it knows; others
+    (footnotes, endnotes) are parsed here once and kept on the part, so changes to the
+    tree can be saved back with ``store_root``."""
+    el = getattr(part, "_element", None)
+    if el is not None:
+        return el
+    cached = getattr(part, "_redact_local_root", None)
+    if cached is None:
+        from lxml import etree
+
+        cached = etree.fromstring(part.blob, etree.XMLParser(resolve_entities=False, huge_tree=True))
+        part._redact_local_root = cached
+    return cached
+
+
+def store_root(part) -> None:
+    """Write a tree from ``docx_root`` back into a part python-docx keeps as bytes."""
+    root = getattr(part, "_redact_local_root", None)
+    if root is not None and getattr(part, "_element", None) is None:
+        from lxml import etree
+
+        part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
 
 
 def _extract(src: Path | bytes, ext: str, depth: int = 0, budget: list[int] | None = None) -> Extracted:

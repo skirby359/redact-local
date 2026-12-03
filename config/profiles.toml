@@ -16,6 +16,11 @@
 # Every profile starts from [defaults] and overrides what it lists.
 
 [defaults]
+# Redacted copies in the original format, written beside each text output: Word files,
+# PDFs and image files. Remove a kind to stop making those copies (run --no-copies stops
+# them all for one run).
+copies = ["docx", "pdf", "image"]
+
 # The spaCy model that finds person names. Installed in the venv; the tool
 # never downloads it (the network guard would stop it anyway).
 spacy_model = "en_core_web_lg"

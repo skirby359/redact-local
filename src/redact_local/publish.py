@@ -1,0 +1,185 @@
+"""Copy a matter's checked, redacted output to a folder outside the matter.
+
+    redact-local publish <matter> <dest> [--accept-findings]
+
+For each source file it copies the redacted copy in the original format where the run
+made one, and the text output otherwise, named after the original with " (redacted)"
+added: ``notice.pdf`` -> ``notice (redacted).pdf``, ``mail.eml`` -> ``mail (redacted).txt``.
+Where a file or folder name itself held a redacted value, its redacted form is used
+instead (``[CLIENT] notice (redacted).pdf``). Subfolders are kept.
+
+It refuses when what would be copied isn't what the user reviewed and checked:
+- ``check`` hasn't run on the current output (check.json records a fingerprint of the
+  output folder; any rerun since changes it);
+- names.txt has changed since the last run, or lists NEW values the user hasn't saved;
+- the last check found something, unless ``accept_findings``;
+- the last run couldn't remove an earlier output, or a network attempt was blocked;
+- the destination is inside the matter (the next run would read the copies as input).
+
+It writes ``redact-local.json`` in the destination: the tool build, profile, and the run,
+check and publish times, and each published file's name and SHA-256. No original names.
+A file already in the destination is overwritten only if an earlier publish wrote it
+(that file lists it); anything else is left alone and the new file gets " (2)".
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+
+from redact_local import build, names
+from redact_local.errors import SafeError
+from redact_local.pipeline import OUT_NAME, PRIVATE, matter_paths
+
+SIDECAR = "redact-local.json"
+FINDING_KINDS = {"known", "word", "neighbour", "shape"}   # possible personal data, not names.txt housekeeping
+TEXT_SOURCES = {".txt", ".md", ".markdown"}
+
+
+@dataclass
+class PublishResult:
+    dest: Path
+    sidecar: Path
+    published: int = 0
+    as_copy: int = 0              # redacted copies in the original format
+    as_text: int = 0              # text output (emails, text files, and files without a copy)
+    text_instead_of_copy: int = 0  # a Word file, PDF or image whose copy was withheld or not made
+    overwritten: int = 0          # replaced a file an earlier publish wrote
+    renamed: int = 0              # " (2)": a file of the same name that publish didn't write was there
+    findings_accepted: int = 0
+    failed_sources: int = 0       # source files the run couldn't read: nothing to publish for them
+
+
+def _load(path: Path, what: str) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError
+        return data
+    except (OSError, ValueError):
+        raise SafeError(f"The matter's {what} could not be read. Rerun the matter, check it, then publish.") from None
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def publish(matter_arg, dest_arg, accept_findings: bool = False) -> PublishResult:
+    from redact_local import check
+    from redact_local.copies import FORMATS
+
+    matter, _scope = matter_paths(matter_arg)
+    private, out_dir = matter / PRIVATE, matter / OUT_NAME
+    if not out_dir.is_dir() or not (private / "manifest.json").is_file():
+        raise SafeError("This matter has no redacted output yet. Run it, check it, then publish.")
+    manifest = _load(private / "manifest.json", "manifest")
+    summary = _load(out_dir / "_summary.json", "summary")
+    if manifest.get("out_dir") != OUT_NAME or "names_sha256" not in manifest:
+        raise SafeError("This matter's output was made by an older version of redact-local. Rerun it, check it, "
+                        "then publish.")
+    if summary.get("stale_outputs_not_removed"):
+        raise SafeError("The last run couldn't remove an earlier output, which may carry an older, less-redacted "
+                        "name. Close it, rerun, check, then publish.")
+    if summary.get("network_attempts_blocked"):
+        raise SafeError("The last run blocked a network attempt, so it is treated as failed. Find out why, rerun, "
+                        "check, then publish.")
+
+    names_path = private / "names.txt"
+    if names.file_hash(names_path) != manifest["names_sha256"]:
+        raise SafeError("names.txt has changed since the last run, so the output doesn't reflect it yet. Rerun, "
+                        "check, then publish.")
+    state = names.load_state(names_path)
+    if state is not None and (state.pending or state.unreadable):
+        n = len(state.pending)
+        raise SafeError(f"names.txt lists {n} NEW value(s) you haven't decided on yet (they are redacted until you "
+                        "do). Look at the NEW lines, save names.txt, rerun, check, then publish.")
+
+    if not (private / check.CHECK_JSON).is_file():
+        raise SafeError("check hasn't run on this output. Run 'redact-local check', review what it finds, then "
+                        "publish.")
+    checked = _load(private / check.CHECK_JSON, "check results")
+    if not checked.get("fingerprint") or checked["fingerprint"] != check.fingerprint(out_dir):
+        raise SafeError("The output has changed since check last ran (a rerun?). Run 'redact-local check' again, "
+                        "then publish.")
+    open_findings = [f for f in checked.get("findings", []) if f.get("kind") in FINDING_KINDS]
+    if open_findings and not accept_findings:
+        raise SafeError(f"The last check found {len(open_findings)} thing(s) to review. Fix them and rerun, or, once "
+                        "you have read check.txt and decided they are fine, publish with --accept-findings.")
+
+    dest = Path(dest_arg).expanduser().resolve()
+    if dest == matter or matter in dest.parents:
+        raise SafeError("The destination is inside the matter folder: the next run would read the published files "
+                        "as input documents. Pick a folder outside the matter.")
+    if any(part.casefold() == PRIVATE for part in dest.parts):
+        raise SafeError("The destination is inside a _redact folder. Pick another folder.")
+    if dest.exists() and not dest.is_dir():
+        raise SafeError("The destination exists and isn't a folder.")
+    dest.mkdir(parents=True, exist_ok=True)
+
+    sidecar = dest / SIDECAR
+    record: dict = {}
+    if sidecar.is_file():
+        try:
+            record = json.loads(sidecar.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            record = {}
+    earlier = record.get("files") if isinstance(record.get("files"), dict) else {}
+    ours = {k.casefold() for k in earlier}
+
+    result = PublishResult(dest, sidecar, findings_accepted=len(open_findings) if accept_findings else 0,
+                           failed_sources=int(summary.get("files", {}).get("failed", 0)))
+    outputs: dict = manifest.get("outputs", {})
+    copies: dict = manifest.get("copies", {})
+    pnames: dict = manifest.get("publish_names", {})
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    files: dict = dict(earlier)
+    for source in sorted(outputs, key=str.casefold):
+        src_ext = Path(source).suffix
+        copy_rel = copies.get(source)
+        if copy_rel and (out_dir / copy_rel).is_file():
+            file, ext = out_dir / copy_rel, src_ext
+            result.as_copy += 1
+        else:
+            file = out_dir / outputs[source]
+            if not file.is_file():
+                continue
+            ext = src_ext if src_ext.lower() in TEXT_SOURCES else ".txt"
+            result.as_text += 1
+            if src_ext.lower() in FORMATS and copy_rel is None and summary.get("copies", {}).get("enabled"):
+                result.text_instead_of_copy += 1
+        parts = pnames.get(source) or [*Path(outputs[source]).parent.parts, Path(outputs[source]).name.split(".")[0]]
+        rel = PurePosixPath(*parts[:-1], f"{parts[-1]} (redacted){ext}")
+        n = 2
+        while (dest / rel).exists() and str(rel).casefold() not in ours:
+            rel = PurePosixPath(*parts[:-1], f"{parts[-1]} (redacted) ({n}){ext}")
+            n += 1
+        if n > 2:
+            result.renamed += 1
+        target = dest / rel
+        if target.exists():
+            result.overwritten += 1
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(file, target)
+        ours.add(str(rel).casefold())
+        files[str(rel)] = {"sha256": _sha256(target), "published_at": now, "run_at": summary.get("run_at"),
+                           "build": summary.get("build")}
+        result.published += 1
+
+    record = {
+        "tool": "redact-local",
+        "note": "Redacted copies published by redact-local. Redaction is never perfect: the copies were reviewed "
+                "and checked by the person who published them, not proven clean.",
+        "last_publish": {
+            "published_at": now, "publish_build": build(), "profile": summary.get("profile"),
+            "run_build": summary.get("build"), "run_at": summary.get("run_at"),
+            "check_build": checked.get("build"), "checked_at": checked.get("at"),
+            "files": result.published, "check_findings_accepted": result.findings_accepted,
+        },
+        "files": dict(sorted(files.items(), key=lambda kv: kv[0].casefold())),
+    }
+    sidecar.write_text(json.dumps(record, indent=1), encoding="utf-8")
+    return result

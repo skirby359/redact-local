@@ -7,6 +7,7 @@
     redact-local where <folder> PERSON-4 ...
     redact-local adopt <folder> F3 F7 ...
     redact-local exhibit <original.pdf|image> [--matter <folder>]
+    redact-local publish <folder> <dest> [--accept-findings]
     redact-local profiles
 
 The console only ever shows counts and paths. While the work runs, anything a
@@ -90,7 +91,7 @@ def cmd_run(args) -> int:
     with _quiet(log_path):
         try:
             result = pipeline.run(args.path, args.profile, args.config, suggest_names=args.suggest_names,
-                                  convert=args.convert)
+                                  convert=args.convert, copies=not args.no_copies)
         except SafeError:
             raise
         except BaseException:
@@ -179,6 +180,27 @@ def cmd_run(args) -> int:
         print(f"{_plural(f['pictures_unread'], 'picture')} inside {_plural(f['pictures_unread_files'], 'Word file')} "
               "could not be read (an old vector format, or damaged). Any text in them is not in the output; "
               "the review sheet's Files table names the files.")
+    cp = s.get("copies") or {}
+    if cp.get("enabled"):
+        kinds = ", ".join(f"{t} {n}" for t, n in cp["by_type"].items())
+        print(f"Redacted copies (original format): {cp['written']} written" + (f" ({kinds})" if kinds else "")
+              + f"; {cp['withheld']} withheld; {cp['not_made'] + cp['failed']} not made")
+        if cp["written"]:
+            print(f"  {_plural(cp['values_replaced'], 'value')} replaced in text; "
+                  f"{_plural(cp['boxes'], 'black box', 'black boxes')} on {cp['pictures_boxed']} of "
+                  f"{_plural(cp['pictures'], 'picture')} (scanned pages included)")
+            print(f"Metadata fields cleared: {cp['metadata_fields_cleared']} (in {_plural(cp['written'], 'copy', 'copies')})")
+        if cp["pictures"]:
+            print(f"  Pictures in the copies: {cp['pictures']}. Anything in them that OCR didn't read as text "
+                  "(handwriting, signatures, photos, small pictures) is NOT redacted: look at them before anyone "
+                  "reads the copies.")
+        if cp["withheld"]:
+            print(f"  {_plural(cp['withheld'], 'copy', 'copies')} withheld: a redacted value could still be read in "
+                  f"{'it' if cp['withheld'] == 1 else 'them'}, so no copy was kept. The text output is unaffected; "
+                  "the review sheet's Files table names the files.")
+        if cp["not_made"] or cp["failed"]:
+            print(f"  {_plural(cp['not_made'] + cp['failed'], 'copy', 'copies')} not made (embedded objects, an "
+                  "unreadable file, or an error); the review sheet's Files table says why.")
     if s.get("stale_outputs_not_removed"):
         print(f"WARNING: {_plural(s['stale_outputs_not_removed'], 'earlier output file')} could not be removed "
               "(locked or read-only). It may carry an older, less-redacted name. Close it and rerun "
@@ -199,7 +221,8 @@ def cmd_run(args) -> int:
     if result.blocked:
         _print_blocked(result.blocked)
         return EXIT_NETWORK
-    return EXIT_PARTIAL if f["failed"] or f["attachments_failed"] or s.get("stale_outputs_not_removed") else EXIT_OK
+    partial = f["failed"] or f["attachments_failed"] or s.get("stale_outputs_not_removed") or cp.get("failed")
+    return EXIT_PARTIAL if partial else EXIT_OK
 
 
 def cmd_restore(args) -> int:
@@ -283,7 +306,15 @@ def cmd_check(args) -> int:
             _log_traceback(log_path)
             raise
     print(f"redact-local {build()} | check")
-    print(f"Output files checked: {result.files}")
+    print(f"Output files checked: {result.files}"
+          + (f" ({_plural(result.copies, 'redacted copy', 'redacted copies')} read back, text and metadata)"
+             if result.copies else ""))
+    if result.copies_unreadable:
+        print(f"WARNING: {_plural(result.copies_unreadable, 'redacted copy', 'redacted copies')} could not be read "
+              "back, so not checked (details in the private run.log). Don't share them until a rerun and check "
+              "read them.")
+    if result.metadata_findings:
+        print(f"Findings in a copy's metadata: {result.metadata_findings} (listed below with the rest)")
     labels = [("known", "Known values still in the output"), ("neighbour", "Capitalized words next to a person's placeholder"),
               ("word", "Words of a person's name on their own"), ("shape", "Identifier shapes"),
               ("names", "names.txt problems")]
@@ -318,7 +349,7 @@ def cmd_check(args) -> int:
     print("  It contains the original values. Open it yourself; Claude must not read it.")
     if any(f.kind in {"known", "word", "neighbour"} and f.placeholder for f in result.findings):
         print(f'Add a finding\'s word to that person\'s names.txt line: redact-local adopt "{result.matter}" <id> ...')
-    return EXIT_FINDINGS if result.findings else EXIT_OK
+    return EXIT_FINDINGS if result.findings or result.copies_unreadable else EXIT_OK
 
 
 def _names_context(matter_arg):
@@ -416,6 +447,40 @@ def cmd_exhibit(args) -> int:
     return EXIT_FINDINGS if result.still_readable else EXIT_OK
 
 
+def cmd_publish(args) -> int:
+    from redact_local import pipeline, publish
+
+    matter, _scope = pipeline.matter_paths(args.matter)
+    log_path = matter / pipeline.PRIVATE / "run.log"
+    with _quiet(log_path if log_path.parent.is_dir() else None):
+        try:
+            result = publish.publish(args.matter, args.dest, accept_findings=args.accept_findings)
+        except SafeError:
+            raise
+        except BaseException:
+            _log_traceback(log_path)
+            raise
+    print(f"redact-local {build()} | publish")
+    print(f"Published {_plural(result.published, 'file')}: {result.as_copy} redacted "
+          f"{'copy' if result.as_copy == 1 else 'copies'} in the original format, {result.as_text} as text")
+    if result.text_instead_of_copy:
+        print(f"  {_plural(result.text_instead_of_copy, 'Word file, PDF or image', 'Word files, PDFs or images')} "
+              "went as text because no redacted copy was kept (withheld or not made; see the review sheet).")
+    if result.overwritten:
+        print(f"  {_plural(result.overwritten, 'file')} replaced that an earlier publish had written.")
+    if result.renamed:
+        print(f"  {_plural(result.renamed, 'file')} named with ' (2)' etc.: a file of that name that publish didn't "
+              "write was already there, and was left alone.")
+    if result.findings_accepted:
+        print(f"  Published with {_plural(result.findings_accepted, 'check finding')} accepted (--accept-findings).")
+    if result.failed_sources:
+        print(f"  {_plural(result.failed_sources, 'source file')} couldn't be read by the last run and "
+              f"{'has' if result.failed_sources == 1 else 'have'} nothing to publish.")
+    print(f"Destination: {result.dest}")
+    print(f"Provenance:  {result.sidecar} (tool version, run, check and publish times, file hashes)")
+    return EXIT_OK
+
+
 def cmd_profiles(args) -> int:
     from redact_local.config import config_dir, list_profiles
 
@@ -440,6 +505,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--convert", action="store_true",
                    help="Switch a matter whose names.txt was written before opt-in: list every value found, and "
                         "keep all of it redacted until you change and save names.txt.")
+    r.add_argument("--no-copies", action="store_true",
+                   help="Write only the text output, no redacted Word/PDF/image copies (see 'copies' in profiles.toml).")
     r.set_defaults(func=cmd_run)
 
     s = sub.add_parser("restore", help="Swap placeholders in a draft back to the real values.")
@@ -480,6 +547,15 @@ def build_parser() -> argparse.ArgumentParser:
     ex.add_argument("--matter", default=None, help="The matter folder (default: the one the file is in).")
     ex.add_argument("--config", default=None, help="Config folder (default: the repo's config/).")
     ex.set_defaults(func=cmd_exhibit)
+
+    pu = sub.add_parser("publish", help="Copy the checked, redacted output to a folder outside the matter, named "
+                                        "after the originals with ' (redacted)'.")
+    pu.add_argument("matter", help="The matter folder.")
+    pu.add_argument("dest", help="The folder to copy into (outside the matter; created if missing).")
+    pu.add_argument("--accept-findings", action="store_true",
+                    help="Publish even though the last check found something (after you have read check.txt and "
+                         "decided it is fine).")
+    pu.set_defaults(func=cmd_publish)
 
     pr = sub.add_parser("profiles", help="List the available profiles.")
     pr.add_argument("--config", default=None)

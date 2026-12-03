@@ -17,6 +17,8 @@ about an identifiable person** while working on this repo.
   `review.html`.** Matters run before 0.2.0 have an older `* - redacted` folder beside them,
   with the same rule. Reach the `redacted\` folder by its full path; listing the matter
   folder to find it would show the original file names.
+  It also holds redacted copies of Word files, PDFs and images: their pictures show whatever
+  OCR didn't read (handwriting, signatures), so open one only after the user has looked at it.
 - **The CLI must never print document text, detected values, or the contents of names.txt,
   key.csv or review.html.** Counts and paths only. Exception messages must not echo document
   text either: raise `redact_local.errors.SafeError` with a fixed message, and send details to
@@ -31,7 +33,9 @@ about an identifiable person** while working on this repo.
 - `src/redact_local/`: `cli` (entry point), `netguard` (in-process network block, installed
   before heavy imports), `extract` (PDF/image/text to text), `detect` (Presidio + spaCy + custom
   regexes), `patterns`, `citations`, `names` (names.txt), `placeholders` (key.csv), `review`
-  (review.html), `restore`, `pipeline` (ties it together).
+  (review.html), `restore`, `pipeline` (ties it together), `copies` (redacted Word/PDF/image
+  copies and their metadata scrub), `docxml` (Word internals shared by extract and copies),
+  `publish` (checked output copied out of the matter).
 - `config/`: `keep.txt`, `keep-court-records.txt`, `profiles.toml`, `common-words.txt`.
 - `skill/SKILL.template.md`: the skill. `scripts/install_skill.py` renders `skill/SKILL.md`
   (gitignored, holds local paths) and links it into `~/.claude/skills/redact-local`.

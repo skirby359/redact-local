@@ -69,13 +69,16 @@ from the current folder.
 ```
 run → confirm the suggested names.txt → check review.html → fix the lists → rerun
     → check → Claude reads the "redacted" folder → Claude drafts with placeholders → restore
+                                                 → publish the redacted copies elsewhere
 ```
 
 1. **Run** (or ask Claude to, via the skill):
    ```
    redact-local run "C:\path\to\matter"
    ```
-   It prints counts and paths, nothing else. The run lists every value it found (people,
+   It prints counts and paths, nothing else. Besides the text output it writes a redacted
+   copy of each Word file, PDF and image in its own format (see
+   [Redacted copies](#redacted-copies-in-the-original-format)). The run lists every value it found (people,
    phones, addresses, VINs...) in `<matter>\_redact\names.txt`, commented out, and
    redacts all of it for now (see [Opt-in: you choose what is redacted](#opt-in-you-choose-what-is-redacted)).
    You can also write `names.txt` yourself before the first run (format below).
@@ -106,6 +109,11 @@ run → confirm the suggested names.txt → check review.html → fix the lists 
    ```
    To file an original document as an exhibit, `exhibit` makes a court copy of it with
    only GR 31(e) identifiers removed (see [Exhibits](#exhibits)).
+9. **Publish** the reviewed, checked output to a folder outside the matter (see
+   [Publish](#publish)):
+   ```
+   redact-local publish "C:\path\to\matter" "C:\path\to\project\work"
+   ```
 
 ## Folders
 
@@ -122,12 +130,13 @@ For a matter folder `X`:
 | `X\_redact\check.txt`, `check.json` | what `check` found, with the text (`adopt` reads the json) | you, and `adopt` |
 | `X\_redact\court\` | court copies of original documents made by `exhibit` (names stay) | you |
 | `X\_redact\restored\` | restored copies of drafts that sat in the output folder | you |
-| `X\redacted\` | one `.txt` per source file, plus `_summary.json` (counts only) | Claude, after you've reviewed |
+| `X\redacted\` | one `.txt` per source file, a redacted copy of each Word file, PDF and image in its own format, plus `_summary.json` (counts only) | Claude, after you've reviewed |
 | `X\_drafts\` | optional: drafts written with placeholders, and the restored copies made from them. A run never reads this folder as input | Claude (the drafts); you (the `- restored` and `- court copy` files) |
 
-Output file names are redacted too (`Jane_Example notice.pdf` → `[CLIENT] notice.pdf.txt`),
-including subfolder names. Only text is written: images are never copied. A run never
-reads `X\redacted\` or `X\_redact\` as input.
+Output file names are redacted too (`Jane_Example notice.pdf` → `[CLIENT] notice.pdf.txt`
+and `[CLIENT] notice.pdf`), including subfolder names. Pictures reach the output folder only
+inside the redacted copies, with what OCR read in them blacked out. A run never reads
+`X\redacted\` or `X\_redact\` as input.
 
 If `X` already has a `redacted` folder of your own, the run stops and asks you to rename
 it, rather than mixing your files into the folder Claude reads.
@@ -409,10 +418,91 @@ They are left alone where they're the word:
 Alone on a line with no closing above, one is listed as a possible miss. The word list is
 `WORD_NAMES` in `detect.py`. Lowercase ("hi will,") isn't caught.
 
-**Metadata is never read.** Only text goes to the output: PDF page text and OCR, image
-OCR, DOCX body, tables, headers, footers and the text in its pictures, and email headers and body. PDF document
-properties (author, title), image EXIF (camera, GPS) and DOCX core properties (author,
-last modified by) are not extracted, so they never reach the output folder.
+**Metadata is never read.** Only text goes to the text output: PDF page text and OCR, image
+OCR, DOCX body, tables, content controls, text boxes, every header and footer, footnotes,
+endnotes, comments and the text in its pictures (tracked changes accepted: deleted text is
+left out), and email headers and body. PDF document properties (author, title), image EXIF
+(camera, GPS) and DOCX properties (author, last modified by) are not extracted. The redacted
+copies have them cleared (see [Metadata](#metadata-in-the-copies)).
+
+## Redacted copies in the original format
+
+Each run also writes, beside `[CLIENT] notice.pdf.txt`, a redacted `[CLIENT] notice.pdf`: the
+document in its own format, from the same decisions as the text. Word files (`.docx`),
+PDFs and images get copies; emails and text files don't (their `.txt` is the copy).
+
+- **Word**: each value is replaced by its placeholder in the body, tables, every header and
+  footer, footnotes, endnotes, comments, text boxes, content controls, field codes and
+  `mailto:` links. A value split across runs ("**Quen**tin Example") goes into the run it starts
+  in, keeping that run's formatting. Tracked changes are accepted, so deleted text is gone.
+  Pictures get black boxes, labelled with the placeholder, where OCR read a redacted value.
+- **PDF**: pages with a text layer get true redaction: the text under each box is removed,
+  not covered, and picture pixels under it are blacked out. Each box is labelled with its
+  placeholder. Scanned pages get black boxes from the OCR and are then **flattened to a
+  picture**, so no hidden text survives. Attachments, comments, form fields, links,
+  bookmarks, thumbnails and JavaScript are removed.
+- **Images**: black boxes from the OCR, saved without EXIF or other metadata.
+
+**Every occurrence is redacted.** The copy finds each value the run redacted in that file
+wherever it appears, so it can redact a little more than the text did: a first name that
+is also a word ("Will") where the text kept the word, or a case name inside a citation in the
+`court-records` profile. Values you left in (opt-in) stay in.
+
+**Each copy is read back** (text layer and OCR, as a run reads an original) and searched for
+the values it should no longer hold. If one can still be read (a box that missed on a scanned
+page), the copy is **withheld**: not kept, counted, and named in the review sheet's Files
+table. Its text output is unaffected. A Word file with an embedded object (an OLE object,
+chart or embedded file) gets no copy, since that can't be redacted.
+
+**Look at the pictures.** A copy shows each picture as a picture. Anything in it that OCR
+didn't read as text (handwriting, a signature, a photo, a logo, a picture too small to OCR)
+is **not** redacted, and was never in the text output either. The run prints how many
+pictures the copies hold. Look at them before anyone, Claude included, reads the copies.
+
+The console prints how many copies were written, withheld or not made, how many values were
+replaced and boxes drawn, and how many metadata fields were cleared. `run --no-copies` skips
+them for one run; `copies` in `config/profiles.toml` picks the kinds.
+
+### Metadata in the copies
+
+- **Word**: all document properties (author, last modified by, title, subject, keywords,
+  description, category, last printed...), the company, manager and template in the app
+  properties, custom properties, the list of people who edited it, customXml data (cover-page
+  and SharePoint properties), document variables, the attached-template path, the thumbnail
+  (a picture of the first page), and picture names and alt text. Comment authors become
+  "Reviewer 1", "Reviewer 2" (initials "R1", "R2").
+- **PDF**: the document information (author, title, subject, producer...), XMP and bookmarks.
+- **Images**: EXIF, XMP and text chunks.
+
+`check` searches each copy's metadata for known values too, as `<file> [metadata]`.
+
+## Publish
+
+```
+redact-local publish "C:\path\to\matter" "C:\path\to\destination" [--accept-findings]
+```
+
+copies the reviewed output out of the matter, for example into a project folder Claude can
+read or a folder you will send. For each source file it copies the redacted copy where there
+is one, and the text otherwise, named after the original with " (redacted)":
+`notice.pdf` → `notice (redacted).pdf`, `mail.eml` → `mail (redacted).txt`. Only where a file
+or folder name itself held a redacted value is its redacted form used
+(`[CLIENT] notice (redacted).pdf`). Subfolders are kept.
+
+It refuses (exit 1) when what it would copy isn't what you reviewed and checked:
+
+- `check` hasn't run since the last run (check records a fingerprint of the output folder);
+- `names.txt` has changed since the last run, or lists NEW values you haven't saved;
+- the last check found something: fix it and rerun, or, once you've read `check.txt` and
+  decided the findings are fine, pass `--accept-findings`;
+- the last run couldn't remove an earlier output, or blocked a network attempt;
+- the destination is inside the matter (the next run would read the copies as input).
+
+It writes `redact-local.json` in the destination: the tool version and commit, the profile,
+the run, check and publish times, and each published file's name and SHA-256. No original
+names. A file already in the destination is replaced only if an earlier publish wrote it;
+anything else is left alone and the new file gets " (2)". The console prints counts and the
+destination path.
 
 ## Profiles
 
@@ -458,7 +548,9 @@ redact-local check "C:\path\to\matter"
 ```
 
 Run it after the last rerun and before anyone, Claude included, reads the output. It reads
-the output, `key.csv` and `names.txt` (the tool reads them; nothing is printed) and looks for:
+the output, `key.csv` and `names.txt` (the tool reads them; nothing is printed). The redacted
+copies are read back the way a run reads an original (text layer and OCR) and their
+metadata is searched too. It looks for:
 
 - **Known values**: a spelling the key holds, or an alias on any names.txt line
   (commented-out suggestions too), still in the output. The run redacted it somewhere, so
@@ -554,8 +646,8 @@ values were cut or withheld, and warns if a placeholder that isn't in the key is
 the text.
 
 This is for drafts written with placeholders (pleadings, declarations, letters). It is not
-a way to file exhibits: the `redacted` output is extracted text, not the document. For
-those, see Exhibits.
+a way to file exhibits: the `redacted` output, copies included, has every name replaced by
+a placeholder. For those, see Exhibits.
 
 ## Exhibits
 
@@ -627,7 +719,8 @@ venv, so lift it while updating packages).
   rest are counted as "not opened"; one that can't be read makes the run partial (exit 4).
 - PDF comments (sticky notes, comments on highlights) aren't extracted. Text boxes drawn on
   the page are.
-- DOCX: footnotes, comments and text boxes aren't extracted. Pictures placed in the file
+- DOCX: everything that holds text is read (see [What gets detected](#what-gets-detected)),
+  but not embedded objects (an embedded spreadsheet, a chart's data). Pictures placed in the file
   (a screenshot pasted under a caption) are OCR'd where they sit and marked
   `[text in embedded image]`; pictures smaller than a line of text are skipped. A picture in
   an old vector format (EMF, WMF) is read only where the imaging library can render it,
@@ -641,6 +734,12 @@ venv, so lift it while updating packages).
   model; a business name with no business word in it can be redacted as a person.
 - `exhibit` boxes on scanned pages are proportional estimates from OCR lines, padded; a
   value OCR misreads isn't found at all. Check every page of a court copy.
+- Redacted copies: pictures show whatever OCR didn't read (handwriting, signatures, photos);
+  boxes on pictures are estimates from OCR lines (the read-back withholds a copy where one
+  missed); a value split across two Word paragraphs isn't found in the copy (the read-back
+  withholds it); in a PDF copy's text layer the placeholders come after the page's other
+  text, so read the `.txt` for the text in order; PDF comments and form fields aren't in the
+  copy (nor in the text); a rotated PDF page with a picture to black out gets no copy.
 - English, plus the Cyrillic rules above. Cyrillic detection is rule-based: a name at the
   start of a sentence with no surname or patronymic ending and not on the first-name list
   ("Петров ответил") can be left in, and so can names in ALL CAPS. Put the person in
@@ -661,9 +760,12 @@ placeholder stability across files and reruns, redacted file names, OCR on a ren
 Cyrillic OCR and Cyrillic names (the OCR tests skip when the model isn't installed),
 PDF text layer and scanned-page fallback, files attached to PDFs (portfolios, paperclips,
 nesting, unreadable attachments), EML and DOCX, restore round trips (text and DOCX) and
-court copies, check / where / adopt, exhibits (text-layer PDF, scanned PDF, image), the
-network guard, and a check that the CLI's stdout and stderr never contain any fake name or
-value, including when a file fails.
+court copies, check / where / adopt, exhibits (text-layer PDF, scanned PDF, image), redacted
+copies (a Word file with the name split across runs and in the header, footer, footnote,
+comment, text box, tracked changes, a picture and the properties; a PDF with a text page, a
+screenshot, a scanned page, metadata, XMP, a bookmark and a link; an image), check reading
+them back and their metadata, publish and its refusals, the network guard, and a check that
+the CLI's stdout and stderr never contain any fake name or value, including when a file fails.
 
 ## Layout
 
@@ -671,7 +773,9 @@ value, including when a file fails.
 src/redact_local/
   cli.py          entry point; routes library output to the private run.log
   netguard.py     in-process network block
-  extract.py      PDF / image / text / EML / DOCX → text
+  extract.py      PDF / image / text / EML / DOCX → text (and where OCR read it)
+  docxml.py       Word internals shared by extract and copies (paragraph text, tracked changes)
+  copies.py       redacted copies in the original format, metadata scrub, read-back
   detect.py       Presidio + spaCy + names.txt + regexes; keep list; citations; misses
   patterns.py     custom regexes (handles, profile URLs, addresses, ZIP+4, DOB, tickets,
                   VINs, plates, email display names)
@@ -682,6 +786,7 @@ src/redact_local/
   restore.py      restore command (and --court)
   check.py        check command: what a run left in the output
   exhibit.py      exhibit command: court copies of original documents
+  publish.py      publish command: checked output copied out of the matter
   pipeline.py     ties a run together
 config/           keep.txt, keep-court-records.txt, profiles.toml, common-words.txt
 skill/            SKILL.template.md (SKILL.md is generated by scripts/install_skill.py)

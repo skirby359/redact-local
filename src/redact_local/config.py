@@ -39,6 +39,8 @@ class Profile:
     opt_in: bool = False
     # Take the first word after the date in a new matter folder's name as the client's surname.
     seed_client_from_folder: bool = True
+    # Redacted copies in the original format, beside the text output: "docx", "pdf", "image".
+    copies: frozenset[str] = frozenset({"docx", "pdf", "image"})
 
 
 def config_dir(override: str | os.PathLike | None = None) -> Path:
@@ -77,6 +79,9 @@ def load_profile(name: str, cfg: Path) -> Profile:
     unknown = redact - ALL_CATEGORIES
     if unknown:
         raise UsageError(f"profiles.toml: unknown categories in 'redact': {', '.join(sorted(unknown))}.")
+    copies = frozenset(str(c).lower() for c in merged.get("copies", ["docx", "pdf", "image"]))
+    if copies - {"docx", "pdf", "image"}:
+        raise UsageError("profiles.toml: 'copies' takes \"docx\", \"pdf\" and \"image\".")
     variants = [str(v) for v in merged.get("name_variants", ["full"])]
     bad = set(variants) - NAME_VARIANTS
     if bad:
@@ -97,6 +102,7 @@ def load_profile(name: str, cfg: Path) -> Profile:
         redact_possessive_names=bool(merged.get("redact_possessive_names", False)),
         opt_in=bool(merged.get("opt_in", False)),
         seed_client_from_folder=bool(merged.get("seed_client_from_folder", True)),
+        copies=copies,
     )
 
 

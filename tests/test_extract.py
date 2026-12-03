@@ -46,8 +46,8 @@ def test_photo_sized_pdf_page_is_ocrd_within_the_size_limit(tmp_path, monkeypatc
     import pymupdf
 
     shapes = []
-    real = extract.ocr_array
-    monkeypatch.setattr(extract, "ocr_array", lambda rgb: (shapes.append(rgb.shape), real(rgb))[1])
+    real = extract.ocr_layout
+    monkeypatch.setattr(extract, "ocr_layout", lambda rgb: (shapes.append(rgb.shape), real(rgb))[1])
     scan = render_png(tmp_path / "scan.png", ["Scanned page", f"Signed by {CLIENT}"], size=96)
     doc = pymupdf.open()
     page = doc.new_page(width=2550, height=3300)
@@ -283,8 +283,8 @@ def test_docx_repeated_picture_is_read_once_and_tiny_ones_are_skipped(tmp_path, 
     path = tmp_path / "twice.docx"
     d.save(str(path))
     calls = []
-    real = extract.ocr_array
-    monkeypatch.setattr(extract, "ocr_array", lambda rgb: (calls.append(1), real(rgb))[1])
+    real = extract.ocr_layout
+    monkeypatch.setattr(extract, "ocr_layout", lambda rgb: (calls.append(1), real(rgb))[1])
     ex = extract.extract(path)
     assert len(calls) == 1 and ex.ocr_regions == 1 and ex.images_unread == 0
     assert ex.text.lower().count("fakerton") == 2      # shown at both places

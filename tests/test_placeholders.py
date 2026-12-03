@@ -71,7 +71,7 @@ def test_renamed_output_replaces_the_stale_one(matter):
     assert before != after or "[WITNESS]" in next(iter(before))
 
 
-def test_only_text_is_written(matter):
+def test_only_text_and_redacted_copies_are_written(matter):
     from conftest import render_png
 
     render_png(matter / "shot.png", ["Hello there"])
@@ -79,5 +79,7 @@ def test_only_text_is_written(matter):
     _write(matter, "data.xlsx", "not really a spreadsheet")
     result = run(matter)
     files = sorted(p.name for p in out_dir(matter).rglob("*") if p.is_file())
-    assert files == ["_summary.json", "note.txt.txt", "shot.png.txt"]
+    # The image gets a redacted copy (read back before it is kept); unsupported files get nothing.
+    assert files == ["_summary.json", "note.txt.txt", "shot.png", "shot.png.txt"]
+    assert result.summary["copies"]["written"] == 1
     assert result.summary["files"]["skipped"] == 1

@@ -29,7 +29,10 @@ Follow them exactly.
 2. **Run the CLI and report only what it prints**: counts and paths.
 3. **Tell the user to open `review.html` themselves** and check it. Never open it.
 4. **Read `<folder>\redacted\` only after the user confirms they've reviewed it, and
-   after `check` has run on the latest output.** Reading `_summary.json` there is fine at
+   after `check` has run on the latest output.** That folder also holds redacted copies of
+   Word files, PDFs and images in their own format. Their pictures show whatever OCR didn't
+   read (handwriting, signatures, photos), so before you open a copy that has pictures, the
+   user must have looked at them. Reading `_summary.json` there is fine at
    any time (counts only). Use the "Output
    folder:" path the CLI printed. Matters run before 0.2.0 have an older copy beside the
    folder, `<folder> - redacted\`. When the CLI reports one, tell the user they can delete
@@ -62,6 +65,7 @@ The CLI runs from its own venv, with `-I` so nothing in the current folder is im
 "{{PYTHON}}" -I -m redact_local run "<folder>" --profile strict
 "{{PYTHON}}" -I -m redact_local run "<folder>" --profile court-records
 "{{PYTHON}}" -I -m redact_local run "<folder>" --convert
+"{{PYTHON}}" -I -m redact_local run "<folder>" --no-copies
 "{{PYTHON}}" -I -m redact_local run "<folder>" --profile strict --suggest-names
 "{{PYTHON}}" -I -m redact_local roles "<folder>" PERSON-4=OWNER PERSON-2=SHOP PERSON-9=KEEP
 "{{PYTHON}}" -I -m redact_local restore "<draft.md|.txt|.docx>" --matter "<folder>"
@@ -70,6 +74,7 @@ The CLI runs from its own venv, with `-I` so nothing in the current folder is im
 "{{PYTHON}}" -I -m redact_local where "<folder>" PERSON-26 CLIENT
 "{{PYTHON}}" -I -m redact_local adopt "<folder>" F4 F6
 "{{PYTHON}}" -I -m redact_local exhibit "<original .pdf|.jpg|.png|.tif>" [--matter "<folder>"]
+"{{PYTHON}}" -I -m redact_local publish "<folder>" "<destination>"
 "{{PYTHON}}" -I -m redact_local profiles
 ```
 
@@ -82,6 +87,25 @@ the person's names.txt line (activating a commented one, which redacts that pers
 the user left in on purpose are not findings; `check` prints how many. `where` prints the line a
 placeholder is on now. Line numbers move when `roles` merges lines: look them up with
 `where` before telling the user a line number.
+
+Each run also writes a **redacted copy in the original format** of every Word file, PDF and
+image, beside its `.txt` in `<folder>\redacted\` (`[CLIENT] notice.pdf` beside
+`[CLIENT] notice.pdf.txt`): placeholders in the text, black boxes over what OCR read in
+pictures and scanned pages, metadata cleared. Relay the "Redacted copies" and "Metadata
+fields cleared" lines. Tell the user how many pictures the copies hold and that anything
+in them OCR didn't read is not redacted. A copy that is "withheld" still had a readable
+value and wasn't kept; its `.txt` is fine. When a task needs the document itself (filling
+in a form, editing a letter), work from the redacted `.docx` copy instead of retyping it.
+
+`publish <folder> <destination>` copies the checked output out of the matter (redacted
+copies where there are some, text otherwise), named `<original name> (redacted).<ext>`,
+with a `redact-local.json` provenance file. Use it when the user wants the reviewed output
+somewhere else, such as a project folder you can read or a folder they will send. It
+refuses if `check` hasn't run since the last run, if names.txt changed since the run or has
+unsaved NEW values, if the last check found something, or if the destination is inside the
+matter: relay the reason and the fix. **Don't add `--accept-findings` yourself**; only when
+the user says they have read `check.txt` and the findings are fine. The destination path is
+the user's to choose.
 
 `exhibit` makes a court copy of an original document (PDF or image) with only GR 31(e)
 identifiers removed (SSNs and account numbers to the last four, driver's licence numbers
@@ -97,8 +121,9 @@ the user before they file. It's for drafts only; exhibits are filed from the ori
 
 Exit codes: 0 ok · 1 error · 2 bad arguments · 3 a network attempt was blocked (treat
 the run as failed and tell the user) · 4 some files, or files attached to a PDF, couldn't
-be read or written (the rest were written; the review sheet's Files table says which), or
-an earlier output couldn't be removed · 5 `check` found something to review, or
+be read or written (the rest were written; the review sheet's Files table says which), an
+earlier output couldn't be removed, or a redacted copy failed with an error · 5 `check` found
+something to review (or couldn't read a redacted copy back), or
 `exhibit` can still read something it hid. **If the CLI prints a WARNING about an earlier output, tell the user and don't
 read the output folder until a rerun no longer shows it.** That file may carry an older,
 less-redacted name.
@@ -159,7 +184,9 @@ Choosing a profile other than the default is the user's call. Ask; don't pick it
      (all matters) or `_redact/keep.txt` (this matter)
    - a "possible miss" that's just a word → `{{CONFIG_DIR}}/common-words.txt`
 4. **Rerun** until the user is satisfied. Placeholders stay stable across reruns.
-5. **Run `check`** on the matter and relay its summary and finding ids. If it finds
+5. **Run `check`** on the matter and relay its summary and finding ids. It also reads the
+   redacted copies back and searches their metadata; a finding in `<file> [metadata]` is a
+   value left in a copy's properties. If it finds
    something, the user reads `_redact\check.txt`. For a finding they confirm is (part of)
    a person, offer `adopt <id>`; for one that isn't, `roles <PLACEHOLDER>=KEEP` or a keep
    list. Rerun and check again until it finds nothing the user wants fixed.
@@ -189,3 +216,5 @@ Choosing a profile other than the default is the user's call. Ask; don't pick it
 8. **Restore**: run `restore`, relay the counts and output path, and tell the user the
    restored file is theirs to open. For filing: `restore --court` for drafts, `exhibit`
    for original documents.
+9. **Publish** when the user wants the reviewed output outside the matter: `publish
+   <folder> <destination>`, after the last `check`. Relay the counts and paths it prints.
