@@ -4,6 +4,13 @@ This tool exists because reading a file in a Claude Code session sends its conte
 hosted model. There is no safe peek. So: **never read, print, sample or search a record
 about an identifiable person** while working on this repo.
 
+Scope: this is about data held on this machine, such as matter folders, voter files and
+client records, even where they are public record. Information that is published and openly
+shared online, looked up on the web for a task, can be read and reported normally: public
+GitHub profiles, repositories, published DMCA notices, websites. The exception is a public
+value taken from a matter file, which still ties a person to the matter. Use the redacted
+copy for that.
+
 ## What that means here
 
 - **Test only with synthetic data generated in code** (`tests/`). Use obviously fake names
