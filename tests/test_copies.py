@@ -61,11 +61,14 @@ def test_matcher_digits_ignore_separators():
 
 # ── the copies ─────────────────────────────────────────────────────────────
 
-def test_copies_are_written_beside_the_text(ran):
+def test_copies_go_to_the_private_folder_and_the_output_stays_text(ran):
     m, result = ran
-    out = m / "redacted"
+    out, private = m / "redacted", m / "_redact" / "copies"
     for name in ("form.docx", "letter.pdf", "shot.png"):
-        assert (out / name).is_file() and (out / f"{name}.txt").is_file()
+        assert (private / name).is_file() and (out / f"{name}.txt").is_file()
+    # The folder Claude reads holds text only: the copies leave the matter through publish.
+    assert sorted(p.name for p in out.rglob("*") if p.is_file()) == [
+        "_summary.json", "form.docx.txt", "letter.pdf.txt", "shot.png.txt"]
     cp = result.summary["copies"]
     assert cp["written"] == 3 and cp["withheld"] == 0 and cp["not_made"] == 0 and cp["failed"] == 0
     assert cp["by_type"] == {"docx": 1, "image": 1, "pdf": 1}
@@ -83,7 +86,7 @@ def test_docx_text_output_reads_every_story(ran):
 
 def test_docx_copy_holds_no_value_anywhere_in_the_file(ran):
     m, _ = ran
-    copy = m / "redacted" / "form.docx"
+    copy = m / "_redact" / "copies" / "form.docx"
     assert not leaked(docx_xml(copy))             # body, header, footer, footnote, comment, rels, properties
     text = extract.extract(copy).text
     assert not leaked(text)
@@ -97,7 +100,7 @@ def test_docx_copy_keeps_the_first_runs_formatting(ran):
     import docx
 
     m, _ = ran
-    d = docx.Document(str(m / "redacted" / "form.docx"))
+    d = docx.Document(str(m / "_redact" / "copies" / "form.docx"))
     p = next(p for p in d.paragraphs if p.text.startswith("Intake form for"))
     runs = p.runs
     assert runs[1].bold and runs[1].text == "[CLIENT]"
@@ -110,7 +113,7 @@ def test_docx_copy_metadata_and_authors_are_cleared(ran):
     import docx
 
     m, _ = ran
-    copy = m / "redacted" / "form.docx"
+    copy = m / "_redact" / "copies" / "form.docx"
     cp = docx.Document(str(copy)).core_properties
     assert cp.author == "" and cp.last_modified_by == "" and cp.title == "" and cp.keywords == ""
     xml = docx_xml(copy)
@@ -122,7 +125,7 @@ def test_pdf_copy_is_truly_redacted_and_scrubbed(ran):
     import pymupdf
 
     m, _ = ran
-    copy = m / "redacted" / "letter.pdf"
+    copy = m / "_redact" / "copies" / "letter.pdf"
     with pymupdf.open(copy) as doc:
         assert doc.page_count == 2
         first = doc[0].get_text()
@@ -139,7 +142,7 @@ def test_image_copy_is_boxed_and_has_no_metadata(ran):
     from PIL import Image
 
     m, _ = ran
-    copy = m / "redacted" / "shot.png"
+    copy = m / "_redact" / "copies" / "shot.png"
     assert not leaked(extract.extract(copy).text)
     with Image.open(copy) as img:
         assert not copies.image_metadata(img)
@@ -169,7 +172,7 @@ def test_check_flags_a_known_value_in_a_copys_metadata(ran, tmp_path):
     m0, _ = ran
     m = tmp_path / "Matter 001"
     shutil.copytree(m0, m)
-    copy = m / "redacted" / "letter.pdf"
+    copy = m / "_redact" / "copies" / "letter.pdf"
     with pymupdf.open(copy) as doc:
         doc.set_metadata({"author": CLIENT})
         doc.save(str(tmp_path / "x.pdf"))
@@ -189,9 +192,60 @@ def test_copy_is_withheld_when_a_value_can_still_be_read(tmp_path, monkeypatch):
     result = run(m)
     cp = result.summary["copies"]
     assert cp["withheld"] == 1 and cp["written"] == 0
-    assert not (m / "redacted" / "shot.png").exists()
+    assert not (m / "_redact" / "copies" / "shot.png").exists()
     assert (m / "redacted" / "shot.png.txt").is_file()
+    assert cp["withheld_readable"] == 1
     assert "withheld" in (m / "_redact" / "review.html").read_text(encoding="utf-8")
+
+
+def test_copy_is_withheld_when_ocr_confidence_is_low(tmp_path, monkeypatch):
+    m = new_matter(tmp_path)
+    render_png(m / "shot.png", ["Hello", f"Signed by {CLIENT}"])
+    monkeypatch.setattr(copies.Trust, "from_profile", classmethod(lambda cls, profile: cls(min_ocr_confidence=1.01)))
+    result = run(m)
+    cp = result.summary["copies"]
+    assert cp["withheld"] == 1 and cp["withheld_low_confidence"] == 1 and cp["written"] == 0
+    assert not (m / "_redact" / "copies" / "shot.png").exists()
+    assert (m / "redacted" / "shot.png.txt").is_file()
+
+
+def _scribble(path, base):
+    """A typed line plus a hand-drawn squiggle, like a signature, which OCR doesn't read."""
+    from PIL import Image, ImageDraw
+
+    with Image.open(base) as img:
+        img = img.convert("RGB")
+        w, h = img.size
+        img = img.crop((0, 0, w, h + 160))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((0, h, w, h + 160), fill="white")
+        pts = [(60 + i * 9, h + 70 + (35 if i % 2 else -35) * ((i % 5) / 4)) for i in range(40)]
+        draw.line(pts, fill="black", width=5)
+        img.save(path)
+
+
+def test_copy_is_withheld_when_ink_was_not_read(tmp_path):
+    m = new_matter(tmp_path)
+    render_png(tmp_path / "base.png", ["Hello", f"Signed by {CLIENT}"])
+    _scribble(m / "signed.png", tmp_path / "base.png")
+    render_png(m / "typed.png", ["Hello", f"Signed by {CLIENT}"])
+    result = run(m)
+    cp = result.summary["copies"]
+    assert cp["withheld_unread_ink"] == 1 and cp["written"] == 1
+    assert not (m / "_redact" / "copies" / "signed.png").exists()
+    assert (m / "_redact" / "copies" / "typed.png").is_file()
+
+
+def test_unread_ink_ignores_text_and_ruled_lines():
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (1200, 600), "white")
+    draw = ImageDraw.Draw(img)
+    draw.line((40, 300, 1160, 300), fill="black", width=3)        # a form's ruled line
+    draw.rectangle((40, 40, 1160, 560), outline="black", width=3)  # and its frame
+    assert copies.unread_ink(img, extract.OcrLayout("", [], [], []), 1.0) == 0.0
+    draw.ellipse((500, 380, 640, 480), outline="black", width=6)  # a stamp-like mark
+    assert copies.unread_ink(img, extract.OcrLayout("", [], [], []), 1.0) > 0.0002
 
 
 def test_word_file_with_an_embedded_object_gets_no_copy(tmp_path):
@@ -205,7 +259,7 @@ def test_word_file_with_an_embedded_object_gets_no_copy(tmp_path):
     d.save(str(m / "form.docx"))
     result = run(m)
     assert result.summary["copies"]["not_made"] == 1
-    assert not (m / "redacted" / "form.docx").exists()
+    assert not (m / "_redact" / "copies" / "form.docx").exists()
     assert (m / "redacted" / "form.docx.txt").is_file()
 
 
@@ -217,7 +271,7 @@ def test_no_copies_option(tmp_path):
     d.add_paragraph(f"Letter to {CLIENT}.")
     d.save(str(m / "form.docx"))
     result = run(m, copies=False)
-    assert not (m / "redacted" / "form.docx").exists()
+    assert not (m / "_redact" / "copies" / "form.docx").exists()
     assert result.summary["copies"]["enabled"] is False
 
 
@@ -232,7 +286,7 @@ def test_rerun_replaces_a_renamed_copy(tmp_path):
     with (m / "_redact" / "names.txt").open("a", encoding="utf-8") as fh:
         fh.write("Zorbleflax\n")
     run(m)
-    names = sorted(p.name for p in (m / "redacted").iterdir())
+    names = sorted(p.name for p in (m / "_redact" / "copies").iterdir())
     assert not any("Zorbleflax" in n for n in names)
     assert sum(1 for n in names if n.endswith(" form.docx")) == 1
 
@@ -250,3 +304,24 @@ def test_cli_run_prints_copy_counts_and_no_values(tmp_path):
     assert "Redacted copies (original format): 1 written" in proc.stdout
     assert "Metadata fields cleared:" in proc.stdout
     assert_no_secrets(proc.stdout + proc.stderr)
+
+
+def test_rerun_removes_copies_an_older_version_left_in_the_output_folder(tmp_path):
+    import json
+
+    import docx
+
+    m = new_matter(tmp_path)
+    d = docx.Document()
+    d.add_paragraph(f"Letter to {CLIENT}.")
+    d.save(str(m / "form.docx"))
+    run(m)
+    # As 0.3.0 before the move: the copy beside its .txt, and no "copies_dir" in the manifest.
+    shutil.move(m / "_redact" / "copies" / "form.docx", m / "redacted" / "form.docx")
+    mf = m / "_redact" / "manifest.json"
+    data = json.loads(mf.read_text(encoding="utf-8"))
+    del data["copies_dir"]
+    mf.write_text(json.dumps(data), encoding="utf-8")
+    run(m)
+    assert not (m / "redacted" / "form.docx").exists()
+    assert (m / "_redact" / "copies" / "form.docx").is_file()

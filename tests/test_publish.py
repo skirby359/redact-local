@@ -123,3 +123,32 @@ def test_cli_publish_prints_counts_only(checked, tmp_path):
     refused = cli("publish", str(checked), str(checked / "inside"))
     assert refused.returncode == 1 and "inside the matter" in refused.stderr
     assert_no_secrets(refused.stdout + refused.stderr)
+
+
+def test_files_with_values_left_in_are_named_partly_redacted(tmp_path):
+    from conftest import OTHER, PHONE, SSN
+
+    m = tmp_path / "Matter 021"
+    m.mkdir()
+    (m / "call.txt").write_text(f"I spoke with {OTHER}. Call {PHONE}. SSN {SSN}.\n", encoding="utf-8")
+    (m / "plain.txt").write_text(f"{OTHER} wrote back.\n", encoding="utf-8")
+    run(m)                                              # client profile: opt-in
+    names_txt = m / "_redact" / "names.txt"
+    body = names_txt.read_text(encoding="utf-8")
+    ssn_line = next(line for line in body.splitlines() if "[SSN-1]" in line)
+    body = body.replace(f"# {OTHER} =>", f"{OTHER} => WITNESS").replace(ssn_line, ssn_line[2:])
+    names_txt.write_text(body, encoding="utf-8")        # the phone number's line stays commented: left in
+    run(m)
+    check.run_check(m, CONFIG)
+    dest = tmp_path / "Published"
+    proc = cli("publish", str(m), str(dest))
+    assert proc.returncode == 0, proc.stderr
+    assert sorted(p.name for p in dest.iterdir()) == ["call (partly redacted).txt", "plain (redacted).txt",
+                                                      "redact-local.json"]
+    assert "leaves 1 value in on purpose" in proc.stdout and "1 published file holds some" in proc.stdout
+    assert_no_secrets(proc.stdout + proc.stderr)
+    side = json.loads((dest / "redact-local.json").read_text(encoding="utf-8"))
+    assert side["last_publish"]["values_left_in"] == 1 and side["last_publish"]["partly_redacted_files"] == 1
+    assert side["files"]["call (partly redacted).txt"]["partly_redacted"] is True
+    assert side["files"]["call (partly redacted).txt"]["occurrences_left_in"] == 1
+    assert side["files"]["plain (redacted).txt"]["partly_redacted"] is False

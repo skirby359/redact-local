@@ -79,7 +79,9 @@ def test_only_text_and_redacted_copies_are_written(matter):
     _write(matter, "data.xlsx", "not really a spreadsheet")
     result = run(matter)
     files = sorted(p.name for p in out_dir(matter).rglob("*") if p.is_file())
-    # The image gets a redacted copy (read back before it is kept); unsupported files get nothing.
-    assert files == ["_summary.json", "note.txt.txt", "shot.png", "shot.png.txt"]
+    # The output is text only; the image's redacted copy (read back before it is kept) goes
+    # to the private _redact\copies. Unsupported files get nothing.
+    assert files == ["_summary.json", "note.txt.txt", "shot.png.txt"]
+    assert (matter / "_redact" / "copies" / "shot.png").is_file()
     assert result.summary["copies"]["written"] == 1
     assert result.summary["files"]["skipped"] == 1

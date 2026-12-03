@@ -21,6 +21,15 @@
 # them all for one run).
 copies = ["docx", "pdf", "image"]
 
+# A scanned page or an image is only trusted as far as OCR read it. Its copy is withheld
+# (not kept, counted) when any OCR line was read with less confidence than
+# copy_min_ocr_confidence (0 to 1: a misread name can't be matched, so it isn't blacked
+# out), or when more than copy_max_unread_ink of the page (a share of its area) is ink OCR
+# didn't read as text: handwriting, a signature, a photo, a stamp. Ruled lines and specks
+# don't count. 0.0002 is about one handwritten word on a letter page.
+copy_min_ocr_confidence = 0.80
+copy_max_unread_ink = 0.0002
+
 # The spaCy model that finds person names. Installed in the venv; the tool
 # never downloads it (the network guard would stop it anyway).
 spacy_model = "en_core_web_lg"

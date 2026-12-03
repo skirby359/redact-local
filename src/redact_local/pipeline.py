@@ -8,6 +8,10 @@ Layout, for a matter folder ``X``:
     X\redacted\           one .txt per source file, names redacted too, plus
                           _summary.json (counts only). Claude reads this after
                           the user has checked review.html. Never read as input.
+                          Text only: no pictures.
+    X\_redact\copies\    redacted copies of Word files, PDFs and images in their own
+                          format (pictures show what OCR didn't read). Private: they
+                          leave the matter only through ``publish``.
     X\_drafts\            optional: work product written with placeholders, and the
                           restored copies made from it. Never read as input, so a
                           draft is not mistaken for one of the matter's documents.
@@ -46,6 +50,7 @@ PRIVATE = "_redact"
 OUT_NAME = "redacted"          # <matter>\redacted\, next to <matter>\_redact\
 LEGACY_SUFFIX = " - redacted"  # before 0.2.0: <matter> - redacted\, beside the matter
 DRAFTS = "_drafts"             # <matter>\_drafts\: drafts and their restored copies, never input
+COPIES = "copies"              # <matter>\_redact\copies\: redacted copies in the original format
 SKIP_FILES = {"desktop.ini", "thumbs.db", ".ds_store"}
 
 log = logging.getLogger("redact_local.run")
@@ -62,6 +67,7 @@ class FileResult:
     output: str | None = None       # output path relative to the output folder
     error: str | None = None        # private: shown in review.html only
     copy: object = None             # copies.CopyResult, when a redacted copy was attempted
+    left_in: int = 0                # opt-in: occurrences left in on purpose (text and file name)
 
 
 @dataclass
@@ -366,6 +372,7 @@ def _apply_opt_in(results: list[FileResult], left_in: set[str]) -> tuple[int, in
                 if s.placeholder in left_in and not s.detector.startswith("names.txt"):
                     a.kept.append(Kept(s.start, s.end, a.text[s.start:s.end], s.category, LEFT_IN, s.detector))
                     count += 1
+                    fr.left_in += 1
                     distinct.add(s.placeholder)
                 else:
                     stay.append(s)
@@ -546,7 +553,9 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
     out_dir.mkdir(exist_ok=True)
     manifest_path = private / "manifest.json"
     manifest: dict[str, str] = {}
-    copies_made: dict[str, str] = {}     # source -> redacted copy, relative to the output folder
+    copies_dir = private / COPIES
+    copies_made: dict[str, str] = {}     # source -> redacted copy, relative to copies_dir
+    copies_base = copies_dir            # where the last run's copies are (see below)
     publish_names: dict[str, list[str]] = {}   # source -> name parts for publish (see publish.py)
     if manifest_path.is_file():
         try:
@@ -556,6 +565,8 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
             if data.get("out_dir") == OUT_NAME:
                 manifest = data.get("outputs", {})
                 copies_made = data.get("copies", {})
+                # Copies made before they moved to _redact\copies sit in the output folder.
+                copies_base = copies_dir if data.get("copies_dir") == COPIES else out_dir
                 publish_names = data.get("publish_names", {})
         except (ValueError, AttributeError):
             manifest = {}
@@ -563,12 +574,12 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
     try:
         # Remove this scope's previous outputs: a rerun may name them differently
         # (a name newly added to names.txt), and the old name must not linger.
-        out_root = out_dir.resolve()
-        for table in (manifest, copies_made):
+        for table, base_dir in ((manifest, out_dir), (copies_made, copies_base)):
+            out_root = base_dir.resolve()
             for source, rel in list(table.items()):
                 if not _in_scope(source, scope_rel):
                     continue
-                target = (out_dir / rel).resolve()
+                target = (base_dir / rel).resolve()
                 try:
                     if target.is_file() and out_root in target.parents:
                         target.unlink()
@@ -578,8 +589,10 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
                     stale_left += 1
                     log.exception("could not remove an earlier output: %s", rel)
         _prune_empty_dirs(out_dir)
+        if copies_dir.is_dir():
+            _prune_empty_dirs(copies_dir)
 
-        used = {v.casefold() for v in [*manifest.values(), *copies_made.values()]}
+        used = {v.casefold() for v in manifest.values()}
         for fr in results:
             if fr.analysis is None:
                 continue
@@ -607,15 +620,19 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
             kind = copies.FORMATS.get(fr.path.suffix.lower())
             if make_copies and kind in profile.copies and fr.error is None:
                 copy_rel = Path(str(candidate)[: -len(".txt")])
-                fr.copy = copies.make_copy(fr.path, out_dir / copy_rel, fr.extracted, fr.analysis,
-                                           engine.english | engine.common)
+                (copies_dir / copy_rel).parent.mkdir(parents=True, exist_ok=True)
+                fr.copy = copies.make_copy(fr.path, copies_dir / copy_rel, fr.extracted, fr.analysis,
+                                           engine.english | engine.common, copies.Trust.from_profile(profile))
                 if fr.copy.status == "written":
-                    used.add(str(copy_rel).casefold())
                     copies_made[fr.source] = str(copy_rel)
     finally:
         registry.save()
         manifest_path.write_text(json.dumps({
-            "out_dir": OUT_NAME, "outputs": manifest, "copies": copies_made, "publish_names": publish_names,
+            "out_dir": OUT_NAME, "outputs": manifest, "copies_dir": COPIES, "copies": copies_made,
+            "publish_names": publish_names,
+            # Occurrences left in on purpose (opt-in), per source: publish names those files
+            # "(partly redacted)". Counts only.
+            "left_in": {fr.source: fr.left_in for fr in results if fr.left_in and fr.source in manifest},
             # names.txt as this run left it: publish refuses if it has changed since.
             "names_sha256": names.file_hash(names_path), "build": build(),
         }, indent=1), encoding="utf-8")
@@ -678,9 +695,15 @@ def _copies_summary(results: list[FileResult], made: bool) -> dict:
     written = [c for c in done if c.status == "written"]
     by_type = Counter(copies.FORMATS[fr.path.suffix.lower()] for fr in results
                       if fr.copy is not None and fr.copy.status == "written")
+    reasons = Counter(c.withheld_kind for c in done if c.status == "withheld")
     return {
         "enabled": made,
         "written": len(written),
+        # Why copies were withheld: OCR confidence too low on a scanned page or image, ink OCR
+        # didn't read (handwriting, a signature, a photo), or a value still readable after boxing.
+        "withheld_low_confidence": reasons.get("low-confidence", 0),
+        "withheld_unread_ink": reasons.get("unread-ink", 0),
+        "withheld_readable": reasons.get("readable", 0),
         "by_type": dict(sorted(by_type.items())),
         "withheld": sum(1 for c in done if c.status == "withheld"),
         "not_made": sum(1 for c in done if c.status == "not made"),

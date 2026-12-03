@@ -102,6 +102,7 @@ class OcrLayout:
     text: str
     items: list   # (x0, y0, x1, y1, text) per OCR item, in the OCR'd array's pixels
     where: list   # (start, end, item) of each item's text in ``text``
+    scores: list = field(default_factory=list)   # OCR confidence (0-1) per item
 
     def boxes(self, a: int, b: int) -> list[tuple[float, float, float, float]]:
         """Pixel boxes covering ``text[a:b]``: for each OCR item it touches, the share of the
@@ -297,11 +298,15 @@ def ocr_layout(rgb) -> OcrLayout:
     result, _ = _ocr_engine()(bgr)
     if not result:
         return OcrLayout("", [], [])
-    boxes = []
-    for box, text, _score in result:
+    boxes, scores = [], []
+    for box, text, score in result:
         ys = [p[1] for p in box]
         xs = [p[0] for p in box]
         boxes.append((min(xs), min(ys), max(xs), max(ys), text))
+        try:
+            scores.append(float(score))
+        except (TypeError, ValueError):
+            scores.append(0.0)
     order = sorted(range(len(boxes)), key=lambda k: ((boxes[k][1] + boxes[k][3]) / 2, boxes[k][0]))
     lines: list[dict] = []
     for k in order:
@@ -324,7 +329,7 @@ def ocr_layout(rgb) -> OcrLayout:
             parts.append(text)
             where.append((pos, pos + len(text), k))
             pos += len(text)
-    return OcrLayout("".join(parts), boxes, where)
+    return OcrLayout("".join(parts), boxes, where, scores)
 
 
 def ocr_array(rgb) -> str:

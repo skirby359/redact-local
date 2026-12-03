@@ -195,9 +195,13 @@ def cmd_run(args) -> int:
                   "(handwriting, signatures, photos, small pictures) is NOT redacted: look at them before anyone "
                   "reads the copies.")
         if cp["withheld"]:
-            print(f"  {_plural(cp['withheld'], 'copy', 'copies')} withheld: a redacted value could still be read in "
-                  f"{'it' if cp['withheld'] == 1 else 'them'}, so no copy was kept. The text output is unaffected; "
-                  "the review sheet's Files table names the files.")
+            print(f"  Withheld (no copy kept; the text output is unaffected; the review sheet's Files table names "
+                  f"them): {cp['withheld_low_confidence']} for low OCR confidence, {cp['withheld_unread_ink']} for ink "
+                  f"OCR didn't read (handwriting, signatures, photos), {cp['withheld_readable']} where a redacted "
+                  "value could still be read")
+        if cp["written"] or cp["withheld"]:
+            print(f"  Copies folder (private, leaves the matter only through publish): "
+                  f"{result.private / 'copies'}")
         if cp["not_made"] or cp["failed"]:
             print(f"  {_plural(cp['not_made'] + cp['failed'], 'copy', 'copies')} not made (embedded objects, an "
                   "unreadable file, or an error); the review sheet's Files table says why.")
@@ -471,6 +475,11 @@ def cmd_publish(args) -> int:
     if result.renamed:
         print(f"  {_plural(result.renamed, 'file')} named with ' (2)' etc.: a file of that name that publish didn't "
               "write was already there, and was left alone.")
+    if result.values_left_in:
+        print(f"  names.txt leaves {_plural(result.values_left_in, 'value')} in on purpose (commented out): "
+              f"{_plural(result.partly_redacted, 'published file')} "
+              f"{'holds' if result.partly_redacted == 1 else 'hold'} some and "
+              f"{'is' if result.partly_redacted == 1 else 'are'} named '(partly redacted)'.")
     if result.findings_accepted:
         print(f"  Published with {_plural(result.findings_accepted, 'check finding')} accepted (--accept-findings).")
     if result.failed_sources:

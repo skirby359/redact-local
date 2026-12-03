@@ -19,8 +19,8 @@ Follow them exactly.
 
 1. **Never open, read, list, search, grep or print anything inside the input folder or
    its `_redact` subfolder.** That includes `names.txt`, `keep.txt`, `key.csv`,
-   `review.html`, `manifest.json`, `run.log`, `check.txt`, `check.json` and the court
-   copies in `_redact\court\`. Don't `ls` the input folder either:
+   `review.html`, `manifest.json`, `run.log`, `check.txt`, `check.json`, the court
+   copies in `_redact\court\` and the redacted copies in `_redact\copies\`. Don't `ls` the input folder either:
    file names can contain names. Don't run a recursive search from any folder that
    contains it. **There are two exceptions: the output folder, `<folder>\redacted\`**
    (rule 4), **and the drafts folder, `<folder>\_drafts\`** (rule 5).
@@ -29,11 +29,8 @@ Follow them exactly.
 2. **Run the CLI and report only what it prints**: counts and paths.
 3. **Tell the user to open `review.html` themselves** and check it. Never open it.
 4. **Read `<folder>\redacted\` only after the user confirms they've reviewed it, and
-   after `check` has run on the latest output.** That folder also holds redacted copies of
-   Word files, PDFs and images in their own format. Their pictures show whatever OCR didn't
-   read (handwriting, signatures, photos), so before you open a copy that has pictures, the
-   user must have looked at them. Reading `_summary.json` there is fine at
-   any time (counts only). Use the "Output
+   after `check` has run on the latest output.** It holds text only. Reading
+   `_summary.json` there is fine at any time (counts only). Use the "Output
    folder:" path the CLI printed. Matters run before 0.2.0 have an older copy beside the
    folder, `<folder> - redacted\`. When the CLI reports one, tell the user they can delete
    it, and don't read it: it's no longer updated.
@@ -89,17 +86,22 @@ placeholder is on now. Line numbers move when `roles` merges lines: look them up
 `where` before telling the user a line number.
 
 Each run also writes a **redacted copy in the original format** of every Word file, PDF and
-image, beside its `.txt` in `<folder>\redacted\` (`[CLIENT] notice.pdf` beside
-`[CLIENT] notice.pdf.txt`): placeholders in the text, black boxes over what OCR read in
-pictures and scanned pages, metadata cleared. Relay the "Redacted copies" and "Metadata
-fields cleared" lines. Tell the user how many pictures the copies hold and that anything
-in them OCR didn't read is not redacted. A copy that is "withheld" still had a readable
-value and wasn't kept; its `.txt` is fine. When a task needs the document itself (filling
-in a form, editing a letter), work from the redacted `.docx` copy instead of retyping it.
+image, into the private `<folder>\_redact\copies\` (rule 1: never open it): placeholders
+in the text, black boxes over what OCR read in pictures and scanned pages, metadata
+cleared. `publish` is the only way they leave the matter. Relay the "Redacted copies",
+"Withheld" and "Metadata fields cleared" lines. Tell the user how many pictures the copies
+hold and that anything in them OCR didn't read is not redacted. A withheld copy wasn't
+kept, because a redacted value could still be read in it, OCR read a scanned page or image
+with low confidence, or it had ink OCR didn't read (handwriting, a signature, a stamp); its
+`.txt` is fine. Work from the `.txt` in `redacted\`.
 
 `publish <folder> <destination>` copies the checked output out of the matter (redacted
 copies where there are some, text otherwise), named `<original name> (redacted).<ext>`,
-with a `redact-local.json` provenance file. Use it when the user wants the reviewed output
+with a `redact-local.json` provenance file. A file that still holds values names.txt leaves
+in on purpose is named `<original name> (partly redacted).<ext>`; relay the line saying how
+many. **Don't open a published Word file, PDF or image** until the user says they have
+looked at its pictures (OCR doesn't read handwriting or signatures); the published `.txt`
+files are fine. Use it when the user wants the reviewed output
 somewhere else, such as a project folder you can read or a folder they will send. It
 refuses if `check` hasn't run since the last run, if names.txt changed since the run or has
 unsaved NEW values, if the last check found something, or if the destination is inside the
@@ -185,8 +187,8 @@ Choosing a profile other than the default is the user's call. Ask; don't pick it
    - a "possible miss" that's just a word → `{{CONFIG_DIR}}/common-words.txt`
 4. **Rerun** until the user is satisfied. Placeholders stay stable across reruns.
 5. **Run `check`** on the matter and relay its summary and finding ids. It also reads the
-   redacted copies back and searches their metadata; a finding in `<file> [metadata]` is a
-   value left in a copy's properties. If it finds
+   redacted copies back and searches their metadata; a finding in `copies\<file> [metadata]`
+   is a value left in a copy's properties. If it finds
    something, the user reads `_redact\check.txt`. For a finding they confirm is (part of)
    a person, offer `adopt <id>`; for one that isn't, `roles <PLACEHOLDER>=KEEP` or a keep
    list. Rerun and check again until it finds nothing the user wants fixed.

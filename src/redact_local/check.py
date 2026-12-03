@@ -3,8 +3,9 @@
     redact-local check <matter>
 
 Reads the matter's redacted output, ``key.csv`` and ``names.txt`` and looks for the
-following. The redacted copies (Word, PDF, images) are read the way a run reads an original
-(text layer and OCR), and their metadata is searched too, as "<file> [metadata]".
+following. The redacted copies in ``_redact\\copies`` (Word, PDF, images) are read the way a
+run reads an original (text layer and OCR), and their metadata is searched too, as
+"copies\\<file> [metadata]".
 
 1. Known values: a spelling the key holds, or an alias on any names.txt line (commented-out
    suggestions too), still in the output. It was redacted somewhere, so finding it elsewhere
@@ -42,7 +43,7 @@ from redact_local.config import (
     config_dir, flexible_term_regex, load_common_words, load_keep_terms, load_profile, normalize_term,
 )
 from redact_local.errors import SafeError
-from redact_local.pipeline import OUT_NAME, PRIVATE, matter_paths
+from redact_local.pipeline import COPIES, OUT_NAME, PRIVATE, matter_paths
 from redact_local.placeholders import Registry
 
 CHECK_TXT, CHECK_JSON = "check.txt", "check.json"
@@ -236,7 +237,7 @@ def run_check(path, config=None) -> CheckResult:
                    load_common_words(cfg), load_keep_terms(profile, cfg, private) + nf.keep)
     registry = Registry(private / "key.csv")
     docs = [_Doc(p, str(p.relative_to(out_dir))) for p in sorted(out_dir.rglob("*.txt"))]
-    copy_docs, unreadable = _copy_docs(out_dir)
+    copy_docs, unreadable = _copy_docs(private / COPIES)
     docs += copy_docs
     person_phs = {ph for ph, cat in registry.category.items()
                   if cat in {"PERSON", "NAME"} and not _CONTACT_SUFFIX.search(ph)}
@@ -412,7 +413,7 @@ def run_check(path, config=None) -> CheckResult:
     for n, f in enumerate(findings, 1):
         f.id = f"F{n}"
     report, data = private / CHECK_TXT, private / CHECK_JSON
-    _write(report, data, matter, docs, findings, skipped, fingerprint(out_dir))
+    _write(report, data, matter, docs, findings, skipped, fingerprint(out_dir, private / COPIES))
     n_copies = sum(1 for d in copy_docs if not d.rel.endswith(METADATA_SUFFIX))
     meta = sum(1 for f in findings if any(h.file.endswith(METADATA_SUFFIX) for h in f.hits))
     return CheckResult(matter, len(docs) - len(copy_docs) + n_copies, findings, skipped, report, data,
@@ -422,17 +423,19 @@ def run_check(path, config=None) -> CheckResult:
 METADATA_SUFFIX = " [metadata]"
 
 
-def _copy_docs(out_dir: Path) -> tuple[list[_Doc], int]:
+def _copy_docs(copies_dir: Path) -> tuple[list[_Doc], int]:
     """The redacted copies, read back as a run reads an original, and their metadata."""
     from redact_local.copies import FORMATS, metadata_text
     from redact_local.extract import extract
     from redact_local.textnorm import normalize_text
 
     docs, unreadable = [], 0
-    for p in sorted(out_dir.rglob("*")):
+    if not copies_dir.is_dir():
+        return docs, unreadable
+    for p in sorted(copies_dir.rglob("*")):
         if not p.is_file() or p.suffix.lower() not in FORMATS:
             continue
-        rel = str(p.relative_to(out_dir))
+        rel = str(Path(COPIES) / p.relative_to(copies_dir))
         try:
             docs.append(_Doc(None, rel, extract(p).text))
         except Exception:
@@ -445,14 +448,18 @@ def _copy_docs(out_dir: Path) -> tuple[list[_Doc], int]:
     return docs, unreadable
 
 
-def fingerprint(out_dir: Path) -> str:
-    """One hash over every file in the output folder (names and contents). ``publish``
-    compares it with the one ``check`` recorded, so it only publishes what was checked."""
+def fingerprint(out_dir: Path, copies_dir: Path | None = None) -> str:
+    """One hash over every file in the output folder and the copies folder (names and
+    contents). ``publish`` compares it with the one ``check`` recorded, so it only publishes
+    what was checked."""
     h = hashlib.sha256()
-    for p in sorted(out_dir.rglob("*"), key=lambda q: str(q.relative_to(out_dir)).casefold()):
-        if p.is_file():
-            h.update(str(p.relative_to(out_dir)).replace("\\", "/").casefold().encode("utf-8") + b"\0")
-            h.update(hashlib.sha256(p.read_bytes()).digest())
+    for label, base in (("out", out_dir), ("copies", copies_dir)):
+        if base is None or not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*"), key=lambda q: str(q.relative_to(base)).casefold()):
+            if p.is_file():
+                h.update(f"{label}/{p.relative_to(base)}".replace("\\", "/").casefold().encode("utf-8") + b"\0")
+                h.update(hashlib.sha256(p.read_bytes()).digest())
     return h.hexdigest()
 
 

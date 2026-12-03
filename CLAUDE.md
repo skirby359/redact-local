@@ -10,15 +10,16 @@ about an identifiable person** while working on this repo.
   (Quentin Fakerton, Marisol Testwell). Never copy a real document into this repo, not even
   "to reproduce a bug". Build a fake document with the same shape instead.
 - **Never open a matter folder's `_redact/` subfolder.** `names.txt`, `keep.txt`, `key.csv`,
-  `review.html`, `manifest.json` and `run.log` all hold real values.
+  `review.html`, `manifest.json` and `run.log` all hold real values, and `_redact/copies/`
+  holds the redacted Word/PDF/image copies, whose pictures show whatever OCR didn't read.
 - **Never open the input documents.** Run the CLI and report its counts.
 - **Never open `* - restored.*` files** or `_redact/restored/`. They hold the real names.
 - **Read a matter's `redacted\` subfolder only after the user says they've checked
   `review.html`.** Matters run before 0.2.0 have an older `* - redacted` folder beside them,
   with the same rule. Reach the `redacted\` folder by its full path; listing the matter
-  folder to find it would show the original file names.
-  It also holds redacted copies of Word files, PDFs and images: their pictures show whatever
-  OCR didn't read (handwriting, signatures), so open one only after the user has looked at it.
+  folder to find it would show the original file names. It holds text only.
+- **Published Word files, PDFs and images** (`publish` output) show the copies' pictures:
+  open one only after the user has looked at it.
 - **The CLI must never print document text, detected values, or the contents of names.txt,
   key.csv or review.html.** Counts and paths only. Exception messages must not echo document
   text either: raise `redact_local.errors.SafeError` with a fixed message, and send details to

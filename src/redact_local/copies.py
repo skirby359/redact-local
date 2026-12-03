@@ -24,6 +24,15 @@ than the text output did (a word that is a name in one place and a word in anoth
 
 Metadata is cleared in every copy (see the scrub functions) and counted.
 
+Copies are written to ``<matter>\\_redact\\copies\\`` (private), never to the output folder
+Claude reads: their pictures show what OCR didn't read. They leave the matter only through
+``publish``.
+
+A scanned page or image is trusted only as far as OCR read it. Its copy is withheld when an
+OCR line was read with low confidence (a misread name can't be matched, so it isn't boxed),
+or when the page has ink OCR didn't read as text (handwriting, a signature, a photo). See
+``Trust``.
+
 Each copy is read back (text layer and OCR, as a run reads an original) and searched for
 the values it should no longer hold. If any can still be read, the copy is withheld:
 deleted, and counted.
@@ -62,6 +71,77 @@ class NotMade(Exception):
     """The copy can't be made safely for this file. The message is fixed wording (no document text)."""
 
 
+class Withheld(Exception):
+    """A scanned page or image OCR can't vouch for. ``kind``: low-confidence | unread-ink."""
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(message)
+        self.kind = kind
+
+
+@dataclass
+class Trust:
+    """How far a scanned page or an image must have been read for its copy to be kept."""
+    min_ocr_confidence: float = 0.80   # every OCR line at least this confident
+    max_unread_ink: float = 0.0002     # share of the page's area in ink OCR didn't read
+
+    @classmethod
+    def from_profile(cls, profile) -> Trust:
+        return cls(getattr(profile, "copy_min_ocr_confidence", 0.80), getattr(profile, "copy_max_unread_ink", 0.0002))
+
+
+INK_WORK_SIDE = 1600     # the ink test runs on the page scaled to this longest side
+INK_LEVEL = 140          # grey levels below this are ink
+INK_MIN_AREA = 30        # pixels (at INK_WORK_SIDE): smaller marks are specks
+INK_MIN_SIDE = 8
+
+
+def unread_ink(img, layout, scale: float = 1.0) -> float:
+    """Share of the picture's area that is ink OCR didn't read: dark marks outside every OCR
+    box (padded), after ruled lines (form boxes, underlines) and specks are taken out."""
+    import cv2
+    import numpy as np
+
+    if "A" in img.getbands():       # transparent areas are background, as OCR saw them
+        from PIL import Image
+
+        rgba = img.convert("RGBA")
+        img = Image.alpha_composite(Image.new("RGBA", rgba.size, (255, 255, 255, 255)), rgba)
+    gray = np.array(img.convert("L"))
+    h, w = gray.shape
+    f = min(1.0, INK_WORK_SIDE / max(h, w))
+    if f < 1.0:
+        gray = cv2.resize(gray, (max(1, round(w * f)), max(1, round(h * f))), interpolation=cv2.INTER_AREA)
+    H, W = gray.shape
+    ink = np.where(gray < INK_LEVEL, 255, 0).astype(np.uint8)
+    lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(10, W // 30), 1)))
+    lines |= cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(10, H // 30))))
+    ink[lines > 0] = 0
+    k = scale * f
+    for x0, y0, x1, y1, _text in (layout.items if layout is not None else []):
+        bh = (y1 - y0) * k
+        ink[max(0, int(y0 * k - 0.3 * bh)):min(H, int(y1 * k + 0.3 * bh) + 1),
+            max(0, int(x0 * k - 0.6 * bh)):min(W, int(x1 * k + 0.6 * bh) + 1)] = 0
+    n, _labels, stats, _c = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    area = sum(int(stats[i, cv2.CC_STAT_AREA]) for i in range(1, n)
+               if stats[i, cv2.CC_STAT_AREA] >= INK_MIN_AREA
+               and max(stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT]) >= INK_MIN_SIDE)
+    return area / float(H * W)
+
+
+def _vouch(img, layout, trust: Trust, scale: float = 1.0) -> None:
+    """Raise Withheld unless OCR read this scanned page or image well enough to trust its boxes."""
+    # Unread ink first: a signature or scribble also drags down OCR's confidence nearby, and
+    # the ink is the reason worth reporting.
+    if unread_ink(img, layout, scale) > trust.max_unread_ink:
+        raise Withheld("unread-ink", "A scanned page or image has ink OCR didn't read as text (handwriting, a "
+                                     "signature, a photo, a stamp), which can't be checked.")
+    scores = layout.scores if layout is not None else []
+    if scores and min(scores) < trust.min_ocr_confidence:
+        raise Withheld("low-confidence", "OCR read part of a scanned page or image with low confidence, so a "
+                                         "misread value might not be blacked out.")
+
+
 @dataclass
 class CopyResult:
     path: Path | None = None
@@ -73,6 +153,7 @@ class CopyResult:
     pictures_boxed: int = 0
     metadata: int = 0              # metadata fields cleared
     residue: int = 0               # redacted values the read-back could still find
+    withheld_kind: str = ""        # low-confidence | unread-ink | readable
 
 
 # ── Finding the redacted values again ──────────────────────────────────────
@@ -267,7 +348,7 @@ def _rel_kind(reltype: str) -> str:
     return reltype.rsplit("/", 1)[-1]
 
 
-def _docx_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResult) -> None:
+def _docx_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResult, trust: Trust) -> None:
     import docx
     from docx.opc.packuri import PackURI
 
@@ -498,7 +579,7 @@ def _scrub_docx_properties(d, pkg, parts) -> int:
 
 # ── PDF ────────────────────────────────────────────────────────────────────
 
-def _pdf_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResult) -> None:
+def _pdf_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResult, trust: Trust) -> None:
     import pymupdf
     from PIL import Image
 
@@ -532,6 +613,7 @@ def _pdf_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResul
                 pix = page.get_pixmap(dpi=_ocr_dpi(page.rect, PAGE_DPI), alpha=False)
                 img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
                 reg = scanned.get(i)
+                _vouch(img, reg.layout if reg is not None else None, trust)
                 hits = layout_hits(reg.layout, matcher) if reg is not None else []
                 if hits:
                     result.boxes += draw_boxes(img, hits)
@@ -640,7 +722,7 @@ def _fit(box, label: str) -> float:
 
 # ── Images ─────────────────────────────────────────────────────────────────
 
-def _image_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResult) -> None:
+def _image_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResult, trust: Trust) -> None:
     from PIL import Image, ImageSequence, UnidentifiedImageError
 
     from redact_local.extract import MAX_FRAMES
@@ -661,6 +743,7 @@ def _image_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyRes
             if f.mode not in ("RGB", "RGBA", "L"):
                 f = f.convert("RGBA" if "A" in f.getbands() or "transparency" in f.info else "RGB")
             reg = by_frame.get(idx)
+            _vouch(f, reg.layout if reg is not None else None, trust, reg.scale if reg is not None else 1.0)
             hits = layout_hits(reg.layout, matcher) if reg is not None else []
             if hits:
                 result.boxes += draw_boxes(f, hits, reg.scale)
@@ -672,7 +755,8 @@ def _image_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyRes
 
 # ── Entry point ────────────────────────────────────────────────────────────
 
-def make_copy(src: Path, dst: Path, extracted, analysis, ordinary: set[str] = frozenset()) -> CopyResult:
+def make_copy(src: Path, dst: Path, extracted, analysis, ordinary: set[str] = frozenset(),
+              trust: Trust | None = None) -> CopyResult:
     """Write a redacted copy of ``src`` to ``dst``, read it back, and withhold it if a
     redacted value can still be found in it."""
     from redact_local.extract import extract
@@ -684,7 +768,11 @@ def make_copy(src: Path, dst: Path, extracted, analysis, ordinary: set[str] = fr
     matcher = matcher_for(analysis, ordinary)
     regions = getattr(extracted, "regions", []) or []
     try:
-        {"docx": _docx_copy, "pdf": _pdf_copy, "image": _image_copy}[kind](src, dst, matcher, regions, result)
+        {"docx": _docx_copy, "pdf": _pdf_copy, "image": _image_copy}[kind](src, dst, matcher, regions, result,
+                                                                           trust or Trust())
+    except Withheld as exc:
+        _remove(dst)
+        return CopyResult(None, "withheld", str(exc), withheld_kind=exc.kind)
     except NotMade as exc:
         _remove(dst)
         return CopyResult(None, "not made", str(exc))
@@ -700,11 +788,12 @@ def make_copy(src: Path, dst: Path, extracted, analysis, ordinary: set[str] = fr
     except Exception:
         log.exception("a redacted copy could not be read back")
         _remove(dst)
-        return CopyResult(None, "withheld", "The copy could not be read back to check it (details in run.log).")
+        return CopyResult(None, "withheld", "The copy could not be read back to check it (details in run.log).",
+                          withheld_kind="readable")
     result.residue = matcher.residue(back.text)
     if result.residue:
         _remove(dst)
-        result.path, result.status = None, "withheld"
+        result.path, result.status, result.withheld_kind = None, "withheld", "readable"
         result.reason = (f"{result.residue} redacted value(s) could still be read in the copy (a picture or scanned "
                          "page where the boxes missed). The text output is unaffected.")
     return result

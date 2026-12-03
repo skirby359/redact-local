@@ -41,6 +41,10 @@ class Profile:
     seed_client_from_folder: bool = True
     # Redacted copies in the original format, beside the text output: "docx", "pdf", "image".
     copies: frozenset[str] = frozenset({"docx", "pdf", "image"})
+    # A scanned page or image whose copy is withheld: an OCR line read with less confidence
+    # than this, or more than this share of the page in ink OCR didn't read.
+    copy_min_ocr_confidence: float = 0.80
+    copy_max_unread_ink: float = 0.0002
 
 
 def config_dir(override: str | os.PathLike | None = None) -> Path:
@@ -103,6 +107,8 @@ def load_profile(name: str, cfg: Path) -> Profile:
         opt_in=bool(merged.get("opt_in", False)),
         seed_client_from_folder=bool(merged.get("seed_client_from_folder", True)),
         copies=copies,
+        copy_min_ocr_confidence=float(merged.get("copy_min_ocr_confidence", 0.80)),
+        copy_max_unread_ink=float(merged.get("copy_max_unread_ink", 0.0002)),
     )
 
 

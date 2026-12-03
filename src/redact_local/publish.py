@@ -3,10 +3,13 @@
     redact-local publish <matter> <dest> [--accept-findings]
 
 For each source file it copies the redacted copy in the original format where the run
-made one, and the text output otherwise, named after the original with " (redacted)"
+made one (from the private ``_redact\\copies``: publish is the only way they leave the
+matter), and the text output otherwise, named after the original with " (redacted)"
 added: ``notice.pdf`` -> ``notice (redacted).pdf``, ``mail.eml`` -> ``mail (redacted).txt``.
-Where a file or folder name itself held a redacted value, its redacted form is used
-instead (``[CLIENT] notice (redacted).pdf``). Subfolders are kept.
+A file that still holds values the user left in on purpose (commented out in names.txt,
+opt-in) is named " (partly redacted)" instead, and the console and redact-local.json say
+how many. Where a file or folder name itself held a redacted value, its redacted form is
+used instead (``[CLIENT] notice (redacted).pdf``). Subfolders are kept.
 
 It refuses when what would be copied isn't what the user reviewed and checked:
 - ``check`` hasn't run on the current output (check.json records a fingerprint of the
@@ -33,7 +36,7 @@ from pathlib import Path, PurePosixPath
 
 from redact_local import build, names
 from redact_local.errors import SafeError
-from redact_local.pipeline import OUT_NAME, PRIVATE, matter_paths
+from redact_local.pipeline import COPIES, OUT_NAME, PRIVATE, matter_paths
 
 SIDECAR = "redact-local.json"
 FINDING_KINDS = {"known", "word", "neighbour", "shape"}   # possible personal data, not names.txt housekeeping
@@ -50,6 +53,8 @@ class PublishResult:
     text_instead_of_copy: int = 0  # a Word file, PDF or image whose copy was withheld or not made
     overwritten: int = 0          # replaced a file an earlier publish wrote
     renamed: int = 0              # " (2)": a file of the same name that publish didn't write was there
+    partly_redacted: int = 0      # published files that hold values left in on purpose
+    values_left_in: int = 0       # distinct values names.txt leaves in (opt-in), matter-wide
     findings_accepted: int = 0
     failed_sources: int = 0       # source files the run couldn't read: nothing to publish for them
 
@@ -102,7 +107,8 @@ def publish(matter_arg, dest_arg, accept_findings: bool = False) -> PublishResul
         raise SafeError("check hasn't run on this output. Run 'redact-local check', review what it finds, then "
                         "publish.")
     checked = _load(private / check.CHECK_JSON, "check results")
-    if not checked.get("fingerprint") or checked["fingerprint"] != check.fingerprint(out_dir):
+    copies_dir = private / (manifest.get("copies_dir") or COPIES)
+    if not checked.get("fingerprint") or checked["fingerprint"] != check.fingerprint(out_dir, copies_dir):
         raise SafeError("The output has changed since check last ran (a rerun?). Run 'redact-local check' again, "
                         "then publish.")
     open_findings = [f for f in checked.get("findings", []) if f.get("kind") in FINDING_KINDS]
@@ -131,7 +137,9 @@ def publish(matter_arg, dest_arg, accept_findings: bool = False) -> PublishResul
     ours = {k.casefold() for k in earlier}
 
     result = PublishResult(dest, sidecar, findings_accepted=len(open_findings) if accept_findings else 0,
-                           failed_sources=int(summary.get("files", {}).get("failed", 0)))
+                           failed_sources=int(summary.get("files", {}).get("failed", 0)),
+                           values_left_in=len(state.left_in) if state is not None else 0)
+    left_in: dict = manifest.get("left_in", {})
     outputs: dict = manifest.get("outputs", {})
     copies: dict = manifest.get("copies", {})
     pnames: dict = manifest.get("publish_names", {})
@@ -140,8 +148,8 @@ def publish(matter_arg, dest_arg, accept_findings: bool = False) -> PublishResul
     for source in sorted(outputs, key=str.casefold):
         src_ext = Path(source).suffix
         copy_rel = copies.get(source)
-        if copy_rel and (out_dir / copy_rel).is_file():
-            file, ext = out_dir / copy_rel, src_ext
+        if copy_rel and (copies_dir / copy_rel).is_file():
+            file, ext = copies_dir / copy_rel, src_ext
             result.as_copy += 1
         else:
             file = out_dir / outputs[source]
@@ -152,10 +160,12 @@ def publish(matter_arg, dest_arg, accept_findings: bool = False) -> PublishResul
             if src_ext.lower() in FORMATS and copy_rel is None and summary.get("copies", {}).get("enabled"):
                 result.text_instead_of_copy += 1
         parts = pnames.get(source) or [*Path(outputs[source]).parent.parts, Path(outputs[source]).name.split(".")[0]]
-        rel = PurePosixPath(*parts[:-1], f"{parts[-1]} (redacted){ext}")
+        partly = int(left_in.get(source, 0))
+        label = "partly redacted" if partly else "redacted"
+        rel = PurePosixPath(*parts[:-1], f"{parts[-1]} ({label}){ext}")
         n = 2
         while (dest / rel).exists() and str(rel).casefold() not in ours:
-            rel = PurePosixPath(*parts[:-1], f"{parts[-1]} (redacted) ({n}){ext}")
+            rel = PurePosixPath(*parts[:-1], f"{parts[-1]} ({label}) ({n}){ext}")
             n += 1
         if n > 2:
             result.renamed += 1
@@ -166,8 +176,10 @@ def publish(matter_arg, dest_arg, accept_findings: bool = False) -> PublishResul
         shutil.copyfile(file, target)
         ours.add(str(rel).casefold())
         files[str(rel)] = {"sha256": _sha256(target), "published_at": now, "run_at": summary.get("run_at"),
-                           "build": summary.get("build")}
+                           "build": summary.get("build"), "partly_redacted": bool(partly),
+                           "occurrences_left_in": partly}
         result.published += 1
+        result.partly_redacted += bool(partly)
 
     record = {
         "tool": "redact-local",
@@ -178,6 +190,9 @@ def publish(matter_arg, dest_arg, accept_findings: bool = False) -> PublishResul
             "run_build": summary.get("build"), "run_at": summary.get("run_at"),
             "check_build": checked.get("build"), "checked_at": checked.get("at"),
             "files": result.published, "check_findings_accepted": result.findings_accepted,
+            # Opt-in: values names.txt leaves in on purpose (its lines are commented out), and
+            # how many published files hold some. Those files are named "(partly redacted)".
+            "values_left_in": result.values_left_in, "partly_redacted_files": result.partly_redacted,
         },
         "files": dict(sorted(files.items(), key=lambda kv: kv[0].casefold())),
     }

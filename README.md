@@ -77,8 +77,8 @@ run → confirm the suggested names.txt → check review.html → fix the lists 
    redact-local run "C:\path\to\matter"
    ```
    It prints counts and paths, nothing else. Besides the text output it writes a redacted
-   copy of each Word file, PDF and image in its own format (see
-   [Redacted copies](#redacted-copies-in-the-original-format)). The run lists every value it found (people,
+   copy of each Word file, PDF and image in its own format to the private
+   `<matter>\_redact\copies\` (see [Redacted copies](#redacted-copies-in-the-original-format)). The run lists every value it found (people,
    phones, addresses, VINs...) in `<matter>\_redact\names.txt`, commented out, and
    redacts all of it for now (see [Opt-in: you choose what is redacted](#opt-in-you-choose-what-is-redacted)).
    You can also write `names.txt` yourself before the first run (format below).
@@ -130,13 +130,14 @@ For a matter folder `X`:
 | `X\_redact\check.txt`, `check.json` | what `check` found, with the text (`adopt` reads the json) | you, and `adopt` |
 | `X\_redact\court\` | court copies of original documents made by `exhibit` (names stay) | you |
 | `X\_redact\restored\` | restored copies of drafts that sat in the output folder | you |
-| `X\redacted\` | one `.txt` per source file, a redacted copy of each Word file, PDF and image in its own format, plus `_summary.json` (counts only) | Claude, after you've reviewed |
+| `X\_redact\copies\` | a redacted copy of each Word file, PDF and image in its own format. They leave the matter only through `publish` | you |
+| `X\redacted\` | one `.txt` per source file, plus `_summary.json` (counts only). Text only | Claude, after you've reviewed |
 | `X\_drafts\` | optional: drafts written with placeholders, and the restored copies made from them. A run never reads this folder as input | Claude (the drafts); you (the `- restored` and `- court copy` files) |
 
-Output file names are redacted too (`Jane_Example notice.pdf` → `[CLIENT] notice.pdf.txt`
-and `[CLIENT] notice.pdf`), including subfolder names. Pictures reach the output folder only
-inside the redacted copies, with what OCR read in them blacked out. A run never reads
-`X\redacted\` or `X\_redact\` as input.
+Output file names are redacted too (`Jane_Example notice.pdf` → `[CLIENT] notice.pdf.txt`,
+and `_redact\copies\[CLIENT] notice.pdf`), including subfolder names. No picture reaches the
+output folder: it holds text only. A run never reads `X\redacted\` or `X\_redact\` as
+input.
 
 If `X` already has a `redacted` folder of your own, the run stops and asks you to rename
 it, rather than mixing your files into the folder Claude reads.
@@ -427,9 +428,11 @@ copies have them cleared (see [Metadata](#metadata-in-the-copies)).
 
 ## Redacted copies in the original format
 
-Each run also writes, beside `[CLIENT] notice.pdf.txt`, a redacted `[CLIENT] notice.pdf`: the
-document in its own format, from the same decisions as the text. Word files (`.docx`),
-PDFs and images get copies; emails and text files don't (their `.txt` is the copy).
+Each run also writes a redacted `_redact\copies\[CLIENT] notice.pdf` to go with
+`redacted\[CLIENT] notice.pdf.txt`: the document in its own format, from the same decisions
+as the text. Word files (`.docx`), PDFs and images get copies; emails and text files don't
+(their `.txt` is the copy). The copies stay in the private `_redact\copies\` so that the
+folder Claude reads holds text only; `publish` is the only way they leave the matter.
 
 - **Word**: each value is replaced by its placeholder in the body, tables, every header and
   footer, footnotes, endnotes, comments, text boxes, content controls, field codes and
@@ -454,10 +457,24 @@ page), the copy is **withheld**: not kept, counted, and named in the review shee
 table. Its text output is unaffected. A Word file with an embedded object (an OLE object,
 chart or embedded file) gets no copy, since that can't be redacted.
 
+**A scanned page or an image must have been read well.** The boxes on a scanned PDF page or
+an image file are only as good as the OCR, so its copy is also withheld when:
+
+- OCR read any line of it with low confidence (below `copy_min_ocr_confidence`, default
+  0.80): a misread value isn't found, so it isn't boxed; or
+- it has ink OCR didn't read as text (handwriting, a signature, a stamp, a photo), more
+  than `copy_max_unread_ink` of the page's area (default 0.0002, about a short scribble on
+  a letter-size page). Ruled lines and form boxes, and specks, don't count. That ink can't
+  be checked for names.
+
+Both settings are in `[defaults]` in `config/profiles.toml` and can be set per profile.
+The console prints how many copies were withheld for each reason. Pictures inside Word
+files and inside PDF pages that have a text layer aren't tested this way (see below).
+
 **Look at the pictures.** A copy shows each picture as a picture. Anything in it that OCR
 didn't read as text (handwriting, a signature, a photo, a logo, a picture too small to OCR)
 is **not** redacted, and was never in the text output either. The run prints how many
-pictures the copies hold. Look at them before anyone, Claude included, reads the copies.
+pictures the copies hold. Look at them before you publish the copies.
 
 The console prints how many copies were written, withheld or not made, how many values were
 replaced and boxes drawn, and how many metadata fields were cleared. `run --no-copies` skips
@@ -474,7 +491,7 @@ them for one run; `copies` in `config/profiles.toml` picks the kinds.
 - **PDF**: the document information (author, title, subject, producer...), XMP and bookmarks.
 - **Images**: EXIF, XMP and text chunks.
 
-`check` searches each copy's metadata for known values too, as `<file> [metadata]`.
+`check` searches each copy's metadata for known values too, as `copies\<file> [metadata]`.
 
 ## Publish
 
@@ -483,15 +500,22 @@ redact-local publish "C:\path\to\matter" "C:\path\to\destination" [--accept-find
 ```
 
 copies the reviewed output out of the matter, for example into a project folder Claude can
-read or a folder you will send. For each source file it copies the redacted copy where there
-is one, and the text otherwise, named after the original with " (redacted)":
-`notice.pdf` → `notice (redacted).pdf`, `mail.eml` → `mail (redacted).txt`. Only where a file
-or folder name itself held a redacted value is its redacted form used
-(`[CLIENT] notice (redacted).pdf`). Subfolders are kept.
+read or a folder you will send. It is the only way the copies in `_redact\copies\` leave the
+matter. For each source file it copies the redacted copy where there is one, and the text
+otherwise, named after the original with " (redacted)": `notice.pdf` →
+`notice (redacted).pdf`, `mail.eml` → `mail (redacted).txt`. Only where a file or folder name
+itself held a redacted value is its redacted form used (`[CLIENT] notice (redacted).pdf`).
+Subfolders are kept.
+
+If `names.txt` leaves values in on purpose (opt-in: their lines are commented out), each
+file that still holds one is named " (partly redacted)" instead (`notice (partly
+redacted).pdf`), and the console and `redact-local.json` say how many values are left in and
+how many files hold some.
 
 It refuses (exit 1) when what it would copy isn't what you reviewed and checked:
 
-- `check` hasn't run since the last run (check records a fingerprint of the output folder);
+- `check` hasn't run since the last run (check records a fingerprint of the output and
+  copies folders);
 - `names.txt` has changed since the last run, or lists NEW values you haven't saved;
 - the last check found something: fix it and rerun, or, once you've read `check.txt` and
   decided the findings are fine, pass `--accept-findings`;
@@ -499,8 +523,9 @@ It refuses (exit 1) when what it would copy isn't what you reviewed and checked:
 - the destination is inside the matter (the next run would read the copies as input).
 
 It writes `redact-local.json` in the destination: the tool version and commit, the profile,
-the run, check and publish times, and each published file's name and SHA-256. No original
-names. A file already in the destination is replaced only if an earlier publish wrote it;
+the run, check and publish times, each published file's name and SHA-256 and whether it is
+partly redacted (and how many occurrences were left in), and the matter-wide count of values
+left in. No original names. A file already in the destination is replaced only if an earlier publish wrote it;
 anything else is left alone and the new file gets " (2)". The console prints counts and the
 destination path.
 
@@ -646,7 +671,7 @@ values were cut or withheld, and warns if a placeholder that isn't in the key is
 the text.
 
 This is for drafts written with placeholders (pleadings, declarations, letters). It is not
-a way to file exhibits: the `redacted` output, copies included, has every name replaced by
+a way to file exhibits: the `redacted` output and the copies have every name replaced by
 a placeholder. For those, see Exhibits.
 
 ## Exhibits
@@ -734,9 +759,11 @@ venv, so lift it while updating packages).
   model; a business name with no business word in it can be redacted as a person.
 - `exhibit` boxes on scanned pages are proportional estimates from OCR lines, padded; a
   value OCR misreads isn't found at all. Check every page of a court copy.
-- Redacted copies: pictures show whatever OCR didn't read (handwriting, signatures, photos);
-  boxes on pictures are estimates from OCR lines (the read-back withholds a copy where one
-  missed); a value split across two Word paragraphs isn't found in the copy (the read-back
+- Redacted copies: pictures inside Word files and inside PDF pages with a text layer show
+  whatever OCR didn't read (handwriting, signatures, photos); scanned pages and image files
+  with unread ink or low-confidence OCR are withheld instead, but a misread OCR line with a
+  high confidence still isn't found. Boxes on pictures are estimates from OCR lines (the
+  read-back withholds a copy where one missed); a value split across two Word paragraphs isn't found in the copy (the read-back
   withholds it); in a PDF copy's text layer the placeholders come after the page's other
   text, so read the `.txt` for the text in order; PDF comments and form fields aren't in the
   copy (nor in the text); a rotated PDF page with a picture to black out gets no copy.
