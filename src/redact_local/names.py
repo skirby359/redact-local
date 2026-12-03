@@ -122,6 +122,11 @@ class NamesFile:
     # suggestion lines. Opt-in profiles decide by these (pipeline._apply_opt_in).
     selected: set[str] = field(default_factory=set)
     listed_commented: set[str] = field(default_factory=set)
+    # Active identifier lines ("1234 Fakewood Ave NE | 1234 FAKEWOOD AVE =>  # [ADDRESS-2]"):
+    # placeholder -> the forms on the line. No name matcher is built from them (it would split
+    # an address into words); the run redacts every copy of each, whatever its case
+    # (pipeline._redact_known_identifiers).
+    identifier_forms: dict[str, list[str]] = field(default_factory=dict)
 
 
 # The "# [PERSON-3], 2 mentions in 1 file" note a suggestion line ends with.
@@ -200,8 +205,9 @@ def parse(path: Path, existing: dict[str, str] | None = None) -> NamesFile:
             nf.selected.discard(noted)
             continue
         if noted and is_identifier(noted):
-            # "509-555-0100 =>   # [PHONE-2]": the detector that found it finds it again, and
-            # the note says to redact it. A name matcher would split an address into words.
+            # "509-555-0100 =>   # [PHONE-2]": the note says to redact it. A name matcher would
+            # split an address into words, so the run looks for each form whole instead.
+            nf.identifier_forms.setdefault(noted, []).extend(a.text.strip() for a in aliases)
             continue
         nf.entries.append(NameEntry(no, aliases, role))
     assign_placeholders(nf, existing or {})

@@ -80,7 +80,12 @@ names.txt, a capitalized word beside a person's placeholder, a word of a person'
 its own, identifier shapes, and names.txt problems. It prints finding ids (`F4`),
 placeholders, names.txt line numbers and counts; the text is in `_redact\check.txt`, for
 the user. Exit 5 means something is open (not fixed, not marked reviewed). `adopt <folder> F4` adds that finding's word to
-the person's names.txt line (activating a commented one, which redacts that person). Values
+the person's names.txt line (activating a commented one, which redacts that person). For a
+"known value" finding on an address, phone or other identifier (`[ADDRESS-2]`), it adds the
+form to that identifier's line instead: a run redacts every copy of each form on an active
+identifier line, and every other copy of an identifier it redacts anywhere, in any case and
+with any punctuation between the words. A finding from an identifier shape has no line;
+the user adds it to names.txt. Values
 the user left in on purpose are not findings; `check` prints how many. `where` prints the line a
 placeholder is on now. Line numbers move when `roles` merges lines: look them up with
 `where` before telling the user a line number.
@@ -194,9 +199,10 @@ Choosing a profile other than the default is the user's call. Ask; don't pick it
    redacted copies back and searches their metadata; a finding in `copies\<file> [metadata]`
    is a value left in a copy's properties. If it finds
    something, the user reads `_redact\check.txt`. For a finding they confirm is (part of)
-   a person, offer `adopt <id>`; for one that isn't, `roles <PLACEHOLDER>=KEEP` or a keep
-   list. Rerun and check again until it finds nothing the user wants fixed. What the user
-   has read and wants left as it is, they mark: `check <folder> --ok <ids they name>`.
+   a person, or a known address, phone or other identifier, offer `adopt <id>`; for one
+   that isn't, `roles <PLACEHOLDER>=KEEP` or a keep list. Rerun and check again until it
+   finds nothing the user wants fixed. What the user has read and wants left as it is,
+   they mark: `check <folder> --ok <ids they name>`.
 6. **The user tells you it's reviewed.** Then read `<folder>\redacted\`.
    - **Roles from context, without seeing names:** if people are still `[PERSON-n]`,
      propose roles from what the redacted text shows (`PERSON-4 → OWNER: signs the

@@ -123,6 +123,9 @@ def cmd_run(args) -> int:
               "(the review sheet's Files table names them).")
     cats = ", ".join(f"{c} {n}" for c, n in sorted(r["by_category"].items(), key=lambda kv: -kv[1]))
     print(f"Redactions: {r['total']} ({r['distinct_values']} distinct)" + (f": {cats}" if cats else ""))
+    if r.get("other_copies"):
+        print(f"  {r['other_copies']} of them: another copy of an address, phone or other identifier "
+              "redacted elsewhere, written differently (any case or punctuation)")
     print(f"Kept: {k['keep_list_occurrences']} keep-list occurrence(s), {k['kept_by_rule']} by rule, "
           f"{k['protected_citations']} protected citation span(s)")
     lv = s.get("possible_misses_by_level") or {}
@@ -412,10 +415,13 @@ def cmd_adopt(args) -> int:
         if f is None:
             raise UsageError(f"No finding {fid} in the last check. Run 'redact-local check' again.")
         ph = _CONTACT.sub("", f.get("placeholder") or "")
-        if f.get("kind") not in {"known", "word", "neighbour"} or not ph or not (
-                f.get("category") in {"PERSON", "NAME"} or ph != f.get("placeholder")):
-            raise UsageError(f"{fid} isn't tied to a person, so there is no names.txt line to add it to. "
-                             "Check it in the report; if it is personal data, add it to names.txt yourself.")
+        person = f.get("category") in {"PERSON", "NAME"} or ph != f.get("placeholder")
+        # A known address, phone or other identifier: its form goes on that identifier's line,
+        # and the run redacts every copy of each form there.
+        identifier = f.get("kind") == "known" and bool(ph) and names.is_identifier(ph)
+        if f.get("kind") not in {"known", "word", "neighbour"} or not ph or not (person or identifier):
+            raise UsageError(f"{fid} isn't tied to a person or a known identifier, so there is no names.txt line "
+                             "to add it to. Check it in the report; if it is personal data, add it to names.txt yourself.")
         additions.append((ph, f.get("value") or ""))
     result = names.add_spellings(names_path, additions, spellings, current)
     print(f"names.txt: {_plural(result.added, 'spelling')} added, {_plural(result.activated, 'line')} made active"
