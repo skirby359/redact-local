@@ -33,8 +33,14 @@ def test_check_finds_known_values_neighbours_and_shapes(matter):
     assert any(f.category == "PHONE" for f in res.of("shape"))
     assert len(res.findings) > len(before.findings)
     # The text is only in the private report; check.json carries what adopt needs.
-    assert "Zelphine" in res.report.read_text(encoding="utf-8")
+    report = res.report.read_text(encoding="utf-8")
+    assert "Zelphine" in report
     assert check.load_findings(matter / "_redact")[nb[0].id]["value"] == "Zelphine"
+    # The two line numbers are told apart: the person's names.txt line, and the output file's line.
+    head = next(line for line in report.splitlines() if line.startswith(f"{nb[0].id} "))
+    assert "(on names.txt line 2)" in head
+    out_line = nb[0].hits[0].line
+    assert f"found in {nb[0].hits[0].file}, line {out_line} of that file:" in report
 
 
 def test_adopt_adds_the_word_to_the_persons_line(matter, tmp_path):

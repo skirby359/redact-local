@@ -578,6 +578,12 @@ def _write(report: Path, data: Path, matter: Path, docs, findings: list[Finding]
         "  - A real person, or part of one: add it to names.txt (or: redact-local adopt <matter> <id>).",
         "  - Harmless (a word, a product, a business): '=> KEEP' on its names.txt line, or keep.txt.",
         "  - Fine as it is, this once (you have read it): redact-local check <matter> --ok <id>.",
+        "  - A word next to a placeholder may belong to someone else beside that person ('[PERSON-3], Jane'",
+        "    where Jane is another person). adopt adds it to the placeholder's names.txt line, so use adopt",
+        "    only if it is part of that person's name; otherwise add it to the right person's line yourself.",
+        "",
+        "Each finding gives the names.txt line of the person it is tied to, if any, then each place it",
+        "was found: the output file and the line number in that file (not a names.txt line).",
         "",
     ]
     for f in findings:
@@ -585,7 +591,7 @@ def _write(report: Path, data: Path, matter: Path, docs, findings: list[Finding]
         if f.placeholder:
             head += f"  [{f.placeholder}]"
         if f.names_line:
-            head += f"  names.txt line {f.names_line}"
+            head += f"  (on names.txt line {f.names_line})"
         if f.category and f.kind == "shape":
             head += f"  {f.category}"
         if f.reviewed:
@@ -596,7 +602,7 @@ def _write(report: Path, data: Path, matter: Path, docs, findings: list[Finding]
         if f.value:
             lines.append(f"    value: {f.value!r}  ({len(f.hits)} place(s) in {f.files} file(s))")
         for h in f.hits[:8]:
-            lines.append(f"    {h.file} : line {h.line} : ...{h.context}...")
+            lines.append(f"    found in {h.file}, line {h.line} of that file: ...{h.context}...")
         if len(f.hits) > 8:
             lines.append(f"    ... and {len(f.hits) - 8} more")
         lines.append("")
