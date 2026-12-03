@@ -1,6 +1,6 @@
 """Copy a matter's checked, redacted output to a folder outside the matter.
 
-    redact-local publish <matter> <dest> [--accept-findings]
+    redact-local publish <matter> <dest>
 
 For each source file it copies the redacted copy in the original format where the run
 made one (from the private ``_redact\\copies``: publish is the only way they leave the
@@ -15,7 +15,8 @@ It refuses when what would be copied isn't what the user reviewed and checked:
 - ``check`` hasn't run on the current output (check.json records a fingerprint of the
   output folder; any rerun since changes it);
 - names.txt has changed since the last run, or lists NEW values the user hasn't saved;
-- the last check found something, unless ``accept_findings``;
+- the last check found possible personal data that is neither fixed nor marked reviewed
+  (``check --ok``), or couldn't read a redacted copy back;
 - the last run couldn't remove an earlier output, or a network attempt was blocked;
 - the destination is inside the matter (the next run would read the copies as input).
 
@@ -39,7 +40,6 @@ from redact_local.errors import SafeError
 from redact_local.pipeline import COPIES, OUT_NAME, PRIVATE, matter_paths
 
 SIDECAR = "redact-local.json"
-FINDING_KINDS = {"known", "word", "neighbour", "shape"}   # possible personal data, not names.txt housekeeping
 TEXT_SOURCES = {".txt", ".md", ".markdown"}
 
 
@@ -55,7 +55,7 @@ class PublishResult:
     renamed: int = 0              # " (2)": a file of the same name that publish didn't write was there
     partly_redacted: int = 0      # published files that hold values left in on purpose
     values_left_in: int = 0       # distinct values names.txt leaves in (opt-in), matter-wide
-    findings_accepted: int = 0
+    findings_reviewed: int = 0    # check findings published as they are, marked reviewed by the user
     failed_sources: int = 0       # source files the run couldn't read: nothing to publish for them
 
 
@@ -73,7 +73,7 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def publish(matter_arg, dest_arg, accept_findings: bool = False) -> PublishResult:
+def publish(matter_arg, dest_arg) -> PublishResult:
     from redact_local import check
     from redact_local.copies import FORMATS
 
@@ -111,10 +111,16 @@ def publish(matter_arg, dest_arg, accept_findings: bool = False) -> PublishResul
     if not checked.get("fingerprint") or checked["fingerprint"] != check.fingerprint(out_dir, copies_dir):
         raise SafeError("The output has changed since check last ran (a rerun?). Run 'redact-local check' again, "
                         "then publish.")
-    open_findings = [f for f in checked.get("findings", []) if f.get("kind") in FINDING_KINDS]
-    if open_findings and not accept_findings:
-        raise SafeError(f"The last check found {len(open_findings)} thing(s) to review. Fix them and rerun, or, once "
-                        "you have read check.txt and decided they are fine, publish with --accept-findings.")
+    if checked.get("copies_unreadable"):
+        raise SafeError("The last check couldn't read a redacted copy back, so it wasn't checked. Rerun, check, "
+                        "then publish.")
+    gated = [f for f in checked.get("findings", []) if f.get("kind") in check.GATED]
+    open_findings = [f for f in gated if not f.get("reviewed")]
+    if open_findings:
+        ids = " ".join(f.get("id", "?") for f in open_findings[:12]) + (" ..." if len(open_findings) > 12 else "")
+        raise SafeError(f"The last check has {len(open_findings)} finding(s) that are neither fixed nor marked "
+                        f"reviewed: {ids}. Fix them and rerun, or, once you have read them in check.txt and they "
+                        "are fine, mark them: redact-local check <matter> --ok <id> ...")
 
     dest = Path(dest_arg).expanduser().resolve()
     if dest == matter or matter in dest.parents:
@@ -136,7 +142,7 @@ def publish(matter_arg, dest_arg, accept_findings: bool = False) -> PublishResul
     earlier = record.get("files") if isinstance(record.get("files"), dict) else {}
     ours = {k.casefold() for k in earlier}
 
-    result = PublishResult(dest, sidecar, findings_accepted=len(open_findings) if accept_findings else 0,
+    result = PublishResult(dest, sidecar, findings_reviewed=len(gated),
                            failed_sources=int(summary.get("files", {}).get("failed", 0)),
                            values_left_in=len(state.left_in) if state is not None else 0)
     left_in: dict = manifest.get("left_in", {})
@@ -189,7 +195,7 @@ def publish(matter_arg, dest_arg, accept_findings: bool = False) -> PublishResul
             "published_at": now, "publish_build": build(), "profile": summary.get("profile"),
             "run_build": summary.get("build"), "run_at": summary.get("run_at"),
             "check_build": checked.get("build"), "checked_at": checked.get("at"),
-            "files": result.published, "check_findings_accepted": result.findings_accepted,
+            "files": result.published, "check_findings_marked_reviewed": result.findings_reviewed,
             # Opt-in: values names.txt leaves in on purpose (its lines are commented out), and
             # how many published files hold some. Those files are named "(partly redacted)".
             "values_left_in": result.values_left_in, "partly_redacted_files": result.partly_redacted,

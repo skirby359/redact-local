@@ -1,6 +1,6 @@
 """Look for personal data a run left in the output, before anyone reads it.
 
-    redact-local check <matter>
+    redact-local check <matter> [--ok F3 F7 neighbour ...] [--clear-ok]
 
 Reads the matter's redacted output, ``key.csv`` and ``names.txt`` and looks for the
 following. The redacted copies in ``_redact\\copies`` (Word, PDF, images) are read the way a
@@ -25,6 +25,13 @@ The console gets counts, finding ids, placeholders and names.txt line numbers on
 finding, with its text, file and line, goes to ``_redact/check.txt`` (for the user, never for
 Claude) and ``_redact/check.json`` (for ``adopt``, which adds a finding's word to that
 person's names.txt line without anyone typing it).
+
+Reviewed marks: once the user has read a finding in check.txt and decided it is fine,
+``--ok F3 F7`` (or a kind: ``--ok neighbour``) marks it reviewed. Marks go to
+``_redact/check-ok.json`` as hashes only (no values): the finding (kind and value) and each
+place it was found (file and surrounding text). A finding stays reviewed across reruns
+until it turns up somewhere new. ``publish`` refuses while a finding of kinds 1-4 is
+neither fixed nor marked; names.txt problems don't hold up publish.
 """
 
 from __future__ import annotations
@@ -46,7 +53,8 @@ from redact_local.errors import SafeError
 from redact_local.pipeline import COPIES, OUT_NAME, PRIVATE, matter_paths
 from redact_local.placeholders import Registry
 
-CHECK_TXT, CHECK_JSON = "check.txt", "check.json"
+CHECK_TXT, CHECK_JSON, CHECK_OK = "check.txt", "check.json", "check-ok.json"
+GATED = ("known", "neighbour", "word", "shape")   # possible personal data: publish waits on these
 _PH = re.compile(r"\[([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*)\]")
 _CONTACT_SUFFIX = re.compile(r"-(?:EMAIL|PHONE|HANDLE)(?:-\d+)?$")
 _NOTE = re.compile(r"#\s*\[([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*)\]")
@@ -78,10 +86,15 @@ class Finding:
     value: str = ""          # private: check.txt / check.json only
     note: str = ""           # names.txt problems: a description without values
     hits: list[Hit] = field(default_factory=list)
+    key: str = ""            # hash of kind and value: what a reviewed mark is filed under
+    reviewed: bool = False   # marked reviewed (check --ok) and found nowhere new since
 
     @property
     def files(self) -> int:
         return len({h.file for h in self.hits})
+
+    def hit_hashes(self) -> list[str]:
+        return sorted({_hash(h.file.replace("\\", "/").casefold(), h.context) for h in self.hits})
 
 
 @dataclass
@@ -96,9 +109,81 @@ class CheckResult:
     copies: int = 0          # redacted copies (Word, PDF, images) read back and checked
     copies_unreadable: int = 0
     metadata_findings: int = 0   # findings in a copy's metadata
+    marked: int = 0          # findings this call marked reviewed (--ok)
 
     def of(self, kind: str) -> list[Finding]:
         return [f for f in self.findings if f.kind == kind]
+
+    @property
+    def reviewed(self) -> list[Finding]:
+        return [f for f in self.findings if f.kind in GATED and f.reviewed]
+
+    @property
+    def open(self) -> list[Finding]:
+        """Possible personal data nobody has fixed or marked reviewed: publish waits on these."""
+        return [f for f in self.findings if f.kind in GATED and not f.reviewed]
+
+
+def _hash(*parts: str) -> str:
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:32]
+
+
+def _load_marks(private: Path) -> dict[str, set[str]]:
+    path = private / CHECK_OK
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return {str(k): {str(x) for x in v} for k, v in data["marks"].items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise SafeError("The reviewed-marks file (_redact\\check-ok.json) could not be read. Delete it and mark "
+                        "the findings again, or run check with --clear-ok.") from None
+
+
+def _save_marks(private: Path, marks: dict[str, set[str]]) -> None:
+    (private / CHECK_OK).write_text(json.dumps(
+        {"version": 1, "note": "Findings marked reviewed by 'check --ok'. Hashes only.",
+         "marks": {k: sorted(v) for k, v in sorted(marks.items())}}, indent=1), encoding="utf-8")
+
+
+def _mark(private: Path, current: str, tokens: list[str], marks: dict[str, set[str]]) -> int:
+    """Add the findings ``tokens`` names (ids or kinds, from the last check) to ``marks``."""
+    from redact_local.errors import UsageError
+
+    path = private / CHECK_JSON
+    if not path.is_file():
+        raise SafeError("No check results for this matter yet. Run 'redact-local check', read check.txt, then mark "
+                        "findings reviewed.")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        last = {f["id"]: f for f in data["findings"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        raise SafeError("The check results file could not be read. Run 'redact-local check' again.") from None
+    if data.get("fingerprint") != current:
+        raise SafeError("The output has changed since the check you read (a rerun?), so its finding ids may mean "
+                        "something else now. Run 'redact-local check', read check.txt, then mark findings.")
+    chosen: dict[str, dict] = {}
+    for tok in tokens:
+        t = tok.strip().casefold()
+        if t in GATED:
+            chosen.update({i: f for i, f in last.items() if f.get("kind") == t})
+            continue
+        f = last.get(tok.strip().upper())
+        if f is None:
+            raise UsageError("One of those isn't a finding id from the last check (F1, F2 ...) or a kind ("
+                             f"{', '.join(GATED)}). Nothing was marked.")
+        if f.get("kind") not in GATED:
+            raise UsageError(f"{f['id']} is a names.txt problem: fix names.txt instead of marking it.")
+        chosen[f["id"]] = f
+    n = 0
+    for f in chosen.values():
+        if not f.get("mark_key"):
+            raise SafeError("The last check was made by an older version. Run 'redact-local check' again, then mark "
+                            "findings.")
+        before = set(marks.get(f["mark_key"], set()))
+        marks.setdefault(f["mark_key"], set()).update(f.get("mark_hits", []))
+        n += marks[f["mark_key"]] != before or not before
+    return n
 
 
 def current_lines(names_path: Path, registry: Registry) -> dict[int, str]:
@@ -217,13 +302,19 @@ def _names_lines(names_path: Path, registry: Registry) -> list[tuple[int, str, b
     return out
 
 
-def run_check(path, config=None) -> CheckResult:
+def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = False) -> CheckResult:
+    """``ok``: finding ids (or kinds) from the last check to mark reviewed first; ``clear_ok``:
+    drop every reviewed mark first."""
     from redact_local import detect
 
     matter, _scope = matter_paths(path)
     private, out_dir = matter / PRIVATE, matter / OUT_NAME
     if not out_dir.is_dir() or not (private / "key.csv").is_file():
         raise SafeError("This matter has no redacted output yet. Run it first.")
+    marks = {} if clear_ok else _load_marks(private)
+    marked = _mark(private, fingerprint(out_dir, private / COPIES), ok, marks) if ok else 0
+    if ok or clear_ok:
+        _save_marks(private, marks)
     profile_name = "client"
     try:
         profile_name = json.loads((out_dir / "_summary.json").read_text(encoding="utf-8")).get("profile") or "client"
@@ -267,7 +358,7 @@ def run_check(path, config=None) -> CheckResult:
     def finding(kind: str, key: tuple, **kw) -> Finding:
         f = by_key.get((kind, *key))
         if f is None:
-            f = Finding(id="", kind=kind, **kw)
+            f = Finding(id="", kind=kind, key=_hash(kind, *map(str, key)), **kw)
             by_key[(kind, *key)] = f
             findings.append(f)
         return f
@@ -412,12 +503,14 @@ def run_check(path, config=None) -> CheckResult:
     findings.sort(key=lambda f: (order[f.kind], -len(f.hits), f.placeholder, f.category))
     for n, f in enumerate(findings, 1):
         f.id = f"F{n}"
+        f.reviewed = f.kind in GATED and f.key in marks and set(f.hit_hashes()) <= marks[f.key]
     report, data = private / CHECK_TXT, private / CHECK_JSON
-    _write(report, data, matter, docs, findings, skipped, fingerprint(out_dir, private / COPIES))
+    _write(report, data, matter, docs, findings, skipped, fingerprint(out_dir, private / COPIES), unreadable)
     n_copies = sum(1 for d in copy_docs if not d.rel.endswith(METADATA_SUFFIX))
     meta = sum(1 for f in findings if any(h.file.endswith(METADATA_SUFFIX) for h in f.hits))
     return CheckResult(matter, len(docs) - len(copy_docs) + n_copies, findings, skipped, report, data,
-                       left_in=len(left_in), copies=n_copies, copies_unreadable=unreadable, metadata_findings=meta)
+                       left_in=len(left_in), copies=n_copies, copies_unreadable=unreadable, metadata_findings=meta,
+                       marked=marked)
 
 
 METADATA_SUFFIX = " [metadata]"
@@ -483,7 +576,7 @@ _KIND_TEXT = {
 
 
 def _write(report: Path, data: Path, matter: Path, docs, findings: list[Finding], skipped: int,
-           output_fingerprint: str = "") -> None:
+           output_fingerprint: str = "", copies_unreadable: int = 0) -> None:
     lines = [
         f"redact-local {build()} check, {datetime.now():%Y-%m-%d %H:%M}",
         f"Matter: {matter}",
@@ -493,6 +586,7 @@ def _write(report: Path, data: Path, matter: Path, docs, findings: list[Finding]
         "How to act on a finding:",
         "  - A real person, or part of one: add it to names.txt (or: redact-local adopt <matter> <id>).",
         "  - Harmless (a word, a product, a business): '=> KEEP' on its names.txt line, or keep.txt.",
+        "  - Fine as it is, this once (you have read it): redact-local check <matter> --ok <id>.",
         "",
     ]
     for f in findings:
@@ -503,6 +597,8 @@ def _write(report: Path, data: Path, matter: Path, docs, findings: list[Finding]
             head += f"  names.txt line {f.names_line}"
         if f.category and f.kind == "shape":
             head += f"  {f.category}"
+        if f.reviewed:
+            head += "  (marked reviewed)"
         lines.append(head)
         if f.note:
             lines.append(f"    {f.note}")
@@ -516,9 +612,10 @@ def _write(report: Path, data: Path, matter: Path, docs, findings: list[Finding]
     report.write_text("\n".join(lines) + "\n", encoding="utf-8")
     data.write_text(json.dumps({
         "build": build(), "matter": str(matter), "at": datetime.now().isoformat(timespec="seconds"),
-        "fingerprint": output_fingerprint,
+        "fingerprint": output_fingerprint, "copies_unreadable": copies_unreadable,
         "findings": [{"id": f.id, "kind": f.kind, "placeholder": f.placeholder, "names_line": f.names_line,
-                      "category": f.category, "value": f.value, "places": len(f.hits)} for f in findings],
+                      "category": f.category, "value": f.value, "places": len(f.hits), "reviewed": f.reviewed,
+                      "mark_key": f.key, "mark_hits": f.hit_hashes()} for f in findings],
     }, indent=1), encoding="utf-8")
 
 

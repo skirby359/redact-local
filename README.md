@@ -100,7 +100,8 @@ run → confirm the suggested names.txt → check review.html → fix the lists 
    ```
    It looks for names and identifiers the run left in the output and prints finding ids
    and counts; the text is in `<matter>\_redact\check.txt`, for you. Fix what's real
-   (`adopt` adds a finding's word to that person's names.txt line) and rerun.
+   (`adopt` adds a finding's word to that person's names.txt line) and rerun. Mark what you
+   have read and is fine as it is: `check "C:\path\to\matter" --ok F3 F7`.
 7. **Tell Claude you've reviewed it.** Claude then reads `<matter>\redacted\`.
 8. **Claude drafts using the placeholders** (`[CLIENT]`, `[PERSON-2]`...), then you (or
    Claude) run `restore` to get the real-name version, which Claude doesn't open:
@@ -128,6 +129,7 @@ For a matter folder `X`:
 | `X\_redact\review.html` | the review sheet (contains originals) | you |
 | `X\_redact\manifest.json`, `run.log` | bookkeeping; the log can hold file names and tracebacks | you |
 | `X\_redact\check.txt`, `check.json` | what `check` found, with the text (`adopt` reads the json) | you, and `adopt` |
+| `X\_redact\check-ok.json` | findings you marked reviewed (`check --ok`), as hashes | the tool |
 | `X\_redact\court\` | court copies of original documents made by `exhibit` (names stay) | you |
 | `X\_redact\restored\` | restored copies of drafts that sat in the output folder | you |
 | `X\_redact\copies\` | a redacted copy of each Word file, PDF and image in its own format. They leave the matter only through `publish` | you |
@@ -496,7 +498,7 @@ them for one run; `copies` in `config/profiles.toml` picks the kinds.
 ## Publish
 
 ```
-redact-local publish "C:\path\to\matter" "C:\path\to\destination" [--accept-findings]
+redact-local publish "C:\path\to\matter" "C:\path\to\destination"
 ```
 
 copies the reviewed output out of the matter, for example into a project folder Claude can
@@ -517,13 +519,18 @@ It refuses (exit 1) when what it would copy isn't what you reviewed and checked:
 - `check` hasn't run since the last run (check records a fingerprint of the output and
   copies folders);
 - `names.txt` has changed since the last run, or lists NEW values you haven't saved;
-- the last check found something: fix it and rerun, or, once you've read `check.txt` and
-  decided the findings are fine, pass `--accept-findings`;
+- the last check has a finding of possible personal data (a known value, a word next to a
+  placeholder, a word of a name, an identifier shape) that is neither fixed nor marked
+  reviewed: fix it and rerun, or, once you've read it in `check.txt` and it is fine, mark
+  it with `check --ok <id>` (see [Check before reading](#check-before-reading)). names.txt
+  problems don't hold it up;
+- the last check couldn't read a redacted copy back;
 - the last run couldn't remove an earlier output, or blocked a network attempt;
 - the destination is inside the matter (the next run would read the copies as input).
 
 It writes `redact-local.json` in the destination: the tool version and commit, the profile,
-the run, check and publish times, each published file's name and SHA-256 and whether it is
+the run, check and publish times, how many check findings were published as they are
+(marked reviewed), each published file's name and SHA-256 and whether it is
 partly redacted (and how many occurrences were left in), and the matter-wide count of values
 left in. No original names. A file already in the destination is replaced only if an earlier publish wrote it;
 anything else is left alone and the new file gets " (2)". The console prints counts and the
@@ -592,7 +599,23 @@ metadata is searched too. It looks for:
 Ordinary English words, keep-list terms and KEEP lines, form labels and citations are
 skipped. The console prints finding ids, placeholders, names.txt line numbers and counts;
 the text, file and line of each finding are in `_redact\check.txt`, for you. Exit code 5
-means something was found. Nothing found lowers the risk; it doesn't prove the output clean.
+means something is open: a finding of the first four kinds that is neither fixed nor
+marked reviewed, a names.txt problem, or a copy it couldn't read back. Nothing found lowers
+the risk; it doesn't prove the output clean.
+
+```
+redact-local check "C:\path\to\matter" --ok F3 F7
+redact-local check "C:\path\to\matter" --ok neighbour
+```
+
+marks findings from the last check **reviewed**: you have read them in `check.txt` and they
+are fine as they are (a capitalized word that isn't a name, say). Give ids, or a kind
+(`known`, `neighbour`, `word`, `shape`) to mark all of that kind. Then it checks again.
+The marks are kept in `_redact\check-ok.json` as hashes only: of the finding (kind and
+value) and of each place it was found (file and surrounding text). A marked finding stays
+reviewed across reruns until it turns up somewhere new, which reopens it. Ids are only
+taken from a check of the current output: after a rerun, check again before marking.
+`--clear-ok` drops every mark. names.txt problems can't be marked; fix names.txt.
 
 ```
 redact-local adopt "C:\path\to\matter" F4 F6

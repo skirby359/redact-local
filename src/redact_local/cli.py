@@ -3,11 +3,11 @@
     redact-local run <path> [--profile client|strict|court-records] [--suggest-names] [--convert]
     redact-local roles <folder> PERSON-4=OWNER PERSON-9=KEEP ...
     redact-local restore <draft> --matter <folder> [--court]
-    redact-local check <folder>
+    redact-local check <folder> [--ok F3 F7 ...] [--clear-ok]
     redact-local where <folder> PERSON-4 ...
     redact-local adopt <folder> F3 F7 ...
     redact-local exhibit <original.pdf|image> [--matter <folder>]
-    redact-local publish <folder> <dest> [--accept-findings]
+    redact-local publish <folder> <dest>
     redact-local profiles
 
 The console only ever shows counts and paths. While the work runs, anything a
@@ -303,13 +303,17 @@ def cmd_check(args) -> int:
     log_path = matter / pipeline.PRIVATE / "run.log"
     with _quiet(log_path if log_path.parent.is_dir() else None):
         try:
-            result = check.run_check(args.matter, args.config)
+            result = check.run_check(args.matter, args.config, ok=args.ok, clear_ok=args.clear_ok)
         except SafeError:
             raise
         except BaseException:
             _log_traceback(log_path)
             raise
     print(f"redact-local {build()} | check")
+    if args.clear_ok:
+        print("Reviewed marks cleared.")
+    if args.ok:
+        print(f"Marked reviewed: {_plural(result.marked, 'finding')}.")
     print(f"Output files checked: {result.files}"
           + (f" ({_plural(result.copies, 'redacted copy', 'redacted copies')} read back, text and metadata)"
              if result.copies else ""))
@@ -331,6 +335,9 @@ def cmd_check(args) -> int:
                 cats[f.category] = cats.get(f.category, 0) + 1
             extra = " (" + ", ".join(f"{c} {n}" for c, n in sorted(cats.items())) + ")"
         print(f"{label}: {len(fs)}{extra}")
+    if result.reviewed or result.open:
+        print(f"Possible personal data: {len(result.open)} open, {len(result.reviewed)} marked reviewed "
+              "(publish waits on the open ones)")
     print(f"Skipped as ordinary words, keep-list terms or form labels: {_plural(result.skipped_values, 'value')}")
     if result.left_in:
         print(f"Left in on purpose (commented out in names.txt), not reported: {_plural(result.left_in, 'value')}")
@@ -346,14 +353,18 @@ def cmd_check(args) -> int:
             line = f", names.txt line {f.names_line}" if f.names_line else ""
             cat = f" {f.category}" if f.kind == "shape" else ""
             print(f"  {f.id:<4} {check._KIND_TEXT[f.kind]}{cat}{who}{line}: "
-                  f"{_plural(len(f.hits), 'place')} in {_plural(f.files, 'file')}")
+                  f"{_plural(len(f.hits), 'place')} in {_plural(f.files, 'file')}"
+                  + (" (marked reviewed)" if f.reviewed else ""))
         if len(result.findings) > 60:
             print(f"  ... and {len(result.findings) - 60} more in the report.")
     print(f"Report: {result.report}")
     print("  It contains the original values. Open it yourself; Claude must not read it.")
     if any(f.kind in {"known", "word", "neighbour"} and f.placeholder for f in result.findings):
         print(f'Add a finding\'s word to that person\'s names.txt line: redact-local adopt "{result.matter}" <id> ...')
-    return EXIT_FINDINGS if result.findings or result.copies_unreadable else EXIT_OK
+    if result.open:
+        print(f'Read in the report and fine as it is: redact-local check "{result.matter}" --ok <id> ...')
+    problems = result.open or result.of("names") or result.copies_unreadable
+    return EXIT_FINDINGS if problems else EXIT_OK
 
 
 def _names_context(matter_arg):
@@ -458,7 +469,7 @@ def cmd_publish(args) -> int:
     log_path = matter / pipeline.PRIVATE / "run.log"
     with _quiet(log_path if log_path.parent.is_dir() else None):
         try:
-            result = publish.publish(args.matter, args.dest, accept_findings=args.accept_findings)
+            result = publish.publish(args.matter, args.dest)
         except SafeError:
             raise
         except BaseException:
@@ -480,8 +491,9 @@ def cmd_publish(args) -> int:
               f"{_plural(result.partly_redacted, 'published file')} "
               f"{'holds' if result.partly_redacted == 1 else 'hold'} some and "
               f"{'is' if result.partly_redacted == 1 else 'are'} named '(partly redacted)'.")
-    if result.findings_accepted:
-        print(f"  Published with {_plural(result.findings_accepted, 'check finding')} accepted (--accept-findings).")
+    if result.findings_reviewed:
+        print(f"  {_plural(result.findings_reviewed, 'check finding')} published as "
+              f"{'it is' if result.findings_reviewed == 1 else 'they are'}, marked reviewed (check --ok).")
     if result.failed_sources:
         print(f"  {_plural(result.failed_sources, 'source file')} couldn't be read by the last run and "
               f"{'has' if result.failed_sources == 1 else 'have'} nothing to publish.")
@@ -535,8 +547,12 @@ def build_parser() -> argparse.ArgumentParser:
     ro.set_defaults(func=cmd_roles)
 
     ch = sub.add_parser("check", help="Look for personal data the run left in the output (counts and ids only; "
-                                      "exit 5 if anything is found).")
+                                      "exit 5 while anything is open).")
     ch.add_argument("matter", help="The matter folder.")
+    ch.add_argument("--ok", nargs="+", metavar="ID", default=None,
+                    help="Mark findings from the last check reviewed, after you have read them in check.txt and "
+                         "they are fine: ids (F3 F7) or a kind (known, neighbour, word, shape).")
+    ch.add_argument("--clear-ok", action="store_true", help="Drop every reviewed mark for this matter.")
     ch.add_argument("--config", default=None, help="Config folder (default: the repo's config/).")
     ch.set_defaults(func=cmd_check)
 
@@ -561,9 +577,6 @@ def build_parser() -> argparse.ArgumentParser:
                                         "after the originals with ' (redacted)'.")
     pu.add_argument("matter", help="The matter folder.")
     pu.add_argument("dest", help="The folder to copy into (outside the matter; created if missing).")
-    pu.add_argument("--accept-findings", action="store_true",
-                    help="Publish even though the last check found something (after you have read check.txt and "
-                         "decided it is fine).")
     pu.set_defaults(func=cmd_publish)
 
     pr = sub.add_parser("profiles", help="List the available profiles.")

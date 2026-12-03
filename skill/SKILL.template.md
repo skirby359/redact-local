@@ -79,7 +79,7 @@ The CLI runs from its own venv, with `-I` so nothing in the current folder is im
 names.txt, a capitalized word beside a person's placeholder, a word of a person's name on
 its own, identifier shapes, and names.txt problems. It prints finding ids (`F4`),
 placeholders, names.txt line numbers and counts; the text is in `_redact\check.txt`, for
-the user. Exit 5 means it found something. `adopt <folder> F4` adds that finding's word to
+the user. Exit 5 means something is open (not fixed, not marked reviewed). `adopt <folder> F4` adds that finding's word to
 the person's names.txt line (activating a commented one, which redacts that person). Values
 the user left in on purpose are not findings; `check` prints how many. `where` prints the line a
 placeholder is on now. Line numbers move when `roles` merges lines: look them up with
@@ -104,10 +104,14 @@ looked at its pictures (OCR doesn't read handwriting or signatures); the publish
 files are fine. Use it when the user wants the reviewed output
 somewhere else, such as a project folder you can read or a folder they will send. It
 refuses if `check` hasn't run since the last run, if names.txt changed since the run or has
-unsaved NEW values, if the last check found something, or if the destination is inside the
-matter: relay the reason and the fix. **Don't add `--accept-findings` yourself**; only when
-the user says they have read `check.txt` and the findings are fine. The destination path is
-the user's to choose.
+unsaved NEW values, if the last check has findings that are neither fixed nor marked
+reviewed, or if the destination is inside the matter: relay the reason and the fix. The
+destination path is the user's to choose.
+
+`check <folder> --ok F3 F7` (or a kind: `--ok neighbour`) marks findings reviewed: fine as
+they are. **Run it only with the ids or kinds the user names, after they say they have read
+those findings in `check.txt`.** Never choose them yourself, and never mark findings to get
+past `publish`. A marked finding reopens if it turns up somewhere new.
 
 `exhibit` makes a court copy of an original document (PDF or image) with only GR 31(e)
 identifiers removed (SSNs and account numbers to the last four, driver's licence numbers
@@ -191,7 +195,8 @@ Choosing a profile other than the default is the user's call. Ask; don't pick it
    is a value left in a copy's properties. If it finds
    something, the user reads `_redact\check.txt`. For a finding they confirm is (part of)
    a person, offer `adopt <id>`; for one that isn't, `roles <PLACEHOLDER>=KEEP` or a keep
-   list. Rerun and check again until it finds nothing the user wants fixed.
+   list. Rerun and check again until it finds nothing the user wants fixed. What the user
+   has read and wants left as it is, they mark: `check <folder> --ok <ids they name>`.
 6. **The user tells you it's reviewed.** Then read `<folder>\redacted\`.
    - **Roles from context, without seeing names:** if people are still `[PERSON-n]`,
      propose roles from what the redacted text shows (`PERSON-4 → OWNER: signs the

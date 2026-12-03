@@ -93,14 +93,76 @@ def test_refuses_a_destination_inside_the_matter(checked):
         publish.publish(checked, checked / "out")
 
 
-def test_refuses_open_findings_unless_accepted(checked, tmp_path):
-    out = checked / "redacted" / "letter.txt.txt"
-    out.write_text(out.read_text(encoding="utf-8") + f"\n{CLIENT}\n", encoding="utf-8")
-    check.run_check(checked, CONFIG)
-    with pytest.raises(SafeError, match="--accept-findings"):
+def _plant(m, text):
+    """Add text to an output file, as if the run had missed it."""
+    out = m / "redacted" / "letter.txt.txt"
+    out.write_text(out.read_text(encoding="utf-8") + text, encoding="utf-8")
+
+
+def test_refuses_open_findings_until_marked_reviewed(checked, tmp_path):
+    _plant(checked, f"\n{CLIENT}\n")
+    first = check.run_check(checked, CONFIG)
+    assert first.open and not first.reviewed
+    with pytest.raises(SafeError, match="neither fixed nor marked reviewed"):
         publish.publish(checked, tmp_path / "Published")
-    result = publish.publish(checked, tmp_path / "Published", accept_findings=True)
-    assert result.findings_accepted >= 1
+    ids = [f.id for f in first.open]
+    marked = check.run_check(checked, CONFIG, ok=ids)
+    assert marked.marked == len(ids) and not marked.open and len(marked.reviewed) == len(ids)
+    result = publish.publish(checked, tmp_path / "Published")
+    assert result.findings_reviewed == len(ids)
+    side = json.loads((tmp_path / "Published" / "redact-local.json").read_text(encoding="utf-8"))
+    assert side["last_publish"]["check_findings_marked_reviewed"] == len(ids)
+    # The marks file holds hashes only.
+    assert not leaked((checked / "_redact" / check.CHECK_OK).read_text(encoding="utf-8"))
+
+
+def test_a_reviewed_finding_reopens_when_it_turns_up_somewhere_new(checked):
+    _plant(checked, f"\n{CLIENT}\n")
+    first = check.run_check(checked, CONFIG)
+    known = [f.id for f in first.of("known")]
+    assert known
+    again = check.run_check(checked, CONFIG, ok=["known"])
+    assert all(f.reviewed for f in again.of("known"))
+    # Same text again, same place: still reviewed after another check.
+    assert check.run_check(checked, CONFIG).of("known")[0].reviewed
+    _plant(checked, f"\nA new paragraph mentions {CLIENT} somewhere else entirely.\n")
+    reopened = check.run_check(checked, CONFIG)
+    assert not reopened.of("known")[0].reviewed and reopened.open
+    assert check.run_check(checked, CONFIG, clear_ok=True).reviewed == []
+
+
+def test_marking_refuses_stale_ids_and_unknown_ones(checked):
+    from redact_local.errors import UsageError
+
+    _plant(checked, f"\n{CLIENT}\n")
+    first = check.run_check(checked, CONFIG)
+    with pytest.raises(UsageError, match="Nothing was marked"):
+        check.run_check(checked, CONFIG, ok=["F999"])
+    _plant(checked, "\nmore text\n")            # the output changed since the check that was read
+    with pytest.raises(SafeError, match="changed since the check you read"):
+        check.run_check(checked, CONFIG, ok=[first.open[0].id])
+
+
+def test_refuses_when_check_could_not_read_a_copy(checked, tmp_path):
+    data = json.loads((checked / "_redact" / check.CHECK_JSON).read_text(encoding="utf-8"))
+    data["copies_unreadable"] = 1
+    (checked / "_redact" / check.CHECK_JSON).write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(SafeError, match="couldn't read a redacted copy back"):
+        publish.publish(checked, tmp_path / "Published")
+
+
+def test_cli_check_ok_marks_and_prints_no_values(checked, tmp_path):
+    _plant(checked, f"\n{CLIENT}\n")
+    proc = cli("check", str(checked), "--config", str(CONFIG))
+    assert proc.returncode == 5 and "open" in proc.stdout and "--ok" in proc.stdout
+    ok = cli("check", str(checked), "--config", str(CONFIG), "--ok", "known", "neighbour", "word", "shape")
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert "Marked reviewed:" in ok.stdout and "(marked reviewed)" in ok.stdout
+    bad = cli("check", str(checked), "--config", str(CONFIG), "--ok", CLIENT)
+    assert bad.returncode != 0
+    for p in (proc, ok, bad):
+        assert_no_secrets(p.stdout + p.stderr)
+    assert cli("publish", str(checked), str(tmp_path / "Published")).returncode == 0
 
 
 def test_republish_overwrites_its_own_files_and_spares_others(checked, tmp_path):
