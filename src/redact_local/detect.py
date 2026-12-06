@@ -489,6 +489,13 @@ class Engine:
         self.matchers = names.build_matchers(
             names_file, profile.name_variants, self.on_keep_list, self.english | common_words
         )
+        # "VALUE:" lines: each form whole, any case, any punctuation between its words.
+        self.value_matchers: list[tuple[re.Pattern, names.ValueEntry]] = []
+        for entry in names_file.values:
+            for form in sorted(entry.forms, key=len, reverse=True):
+                rx = patterns.known_value_regex(form, "VALUE", min_chars=2)
+                if rx is not None:
+                    self.value_matchers.append((rx, entry))
         # Name words from names.txt (4+ letters) to look for misspelled in OCR'd text.
         self._fuzzy: list[tuple[str, names.NameEntry]] = []
         for entry in names_file.entries:
@@ -546,6 +553,14 @@ class Engine:
                         ident = ident_for(kind_cat, hit.group(0))
                 candidates.append(Span(hit.start(), hit.end(), cat, f"names.txt ({m.variant})", ident,
                                        fixed=fixed, primary=primary, priority=prio, kind=m.kind))
+        for rx, entry in self.value_matchers:
+            fixed = entry.placeholder_base
+            ident = f"NAMES|{fixed}" if fixed else ident_for("VALUE", entry.canonical)
+            for hit in rx.finditer(text):
+                if hit.end() > hit.start():
+                    candidates.append(Span(hit.start(), hit.end(), "VALUE", "names.txt (value)", ident,
+                                           fixed=fixed, primary=entry.canonical, priority=P_NAMES_STRUCT,
+                                           kind="value"))
 
         # Presidio + spaCy, chunked
         for offset, chunk in _chunks(text):

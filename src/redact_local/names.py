@@ -108,6 +108,20 @@ class NameEntry:
         return names[0] if names else self.aliases[0].text
 
 
+@dataclass
+class ValueEntry:
+    """A "VALUE: ..." line: text redacted exactly as typed, never split into words. For what
+    is not a person and has no detector: an employer, an account number, "Credit score 712"."""
+    line_no: int
+    forms: list[str]
+    role: str | None = None
+    placeholder_base: str | None = None
+
+    @property
+    def canonical(self) -> str:
+        return self.forms[0]
+
+
 KEEP_ROLE = "KEEP"
 
 
@@ -127,6 +141,34 @@ class NamesFile:
     # an address into words); the run redacts every copy of each, whatever its case
     # (pipeline._redact_known_identifiers).
     identifier_forms: dict[str, list[str]] = field(default_factory=dict)
+    # "PAGES 6-7: Loan docs": pages blanked whole in files whose name contains the text
+    # (casefolded, forward slashes). None for every page.
+    withhold_pages: list[tuple[str, set[int] | None]] = field(default_factory=list)
+    # "VALUE: Example Widgets Inc => EMPLOYER": redacted whole (detect.Engine).
+    values: list[ValueEntry] = field(default_factory=list)
+
+
+# "PAGES 6-7, 9: Loan docs" or "PAGES ALL: scan of licence"
+_PAGES_LINE = re.compile(r"(?i)^PAGES?\s+(ALL|\d[\d\s,\-]*?)\s*:\s*(\S.*?)\s*$")
+_FROM_AI = re.compile(r"\s#.*\bfound by local AI\b")
+# "VALUE: Example Widgets Inc | EXAMPLE WIDGETS => EMPLOYER"
+_VALUE_LINE = re.compile(r"(?i)^VALUES?\s*:\s*(.*?)\s*$")
+
+
+def _page_set(spec: str) -> set[int] | None:
+    if spec.strip().upper() == "ALL":
+        return None
+    out: set[int] = set()
+    for part in re.split(r"[,\s]+", spec.strip()):
+        if not part:
+            continue
+        if "-" in part:
+            a, _, b = part.partition("-")
+            if a.isdigit() and b.isdigit() and int(a) <= int(b) <= int(a) + 2000:
+                out.update(range(int(a), int(b) + 1))
+        elif part.isdigit():
+            out.add(int(part))
+    return out
 
 
 # The "# [PERSON-3], 2 mentions in 1 file" note a suggestion line ends with.
@@ -183,6 +225,8 @@ def parse(path: Path, existing: dict[str, str] | None = None) -> NamesFile:
         if not line:
             continue
         noted = note_placeholder(line)
+        # A name line the local AI review wrote before its finds became VALUE lines: matched whole too.
+        from_ai = _FROM_AI.search(line) is not None
         if line.startswith("#"):
             if noted and "=>" in line and raw.rstrip() not in _BOILERPLATE:
                 nf.listed_commented.add(noted)
@@ -191,6 +235,32 @@ def parse(path: Path, existing: dict[str, str] | None = None) -> NamesFile:
             nf.selected.add(noted)
         line = _INLINE_COMMENT.sub("", line).strip()
         if not line:
+            continue
+        pm = _PAGES_LINE.match(line)
+        if pm:
+            frag = pm.group(2).replace("\\", "/").casefold()
+            pages = _page_set(pm.group(1))
+            if frag and (pages is None or pages):
+                nf.withhold_pages.append((frag, pages))
+            else:
+                nf.bad_lines += 1
+            continue
+        if re.match(r"(?i)^PAGES?\s+\S[^=|]*:", line):
+            nf.bad_lines += 1           # meant as a PAGES line, but the pages can't be read
+            continue
+        vm = _VALUE_LINE.match(line)
+        if vm:
+            body, role = vm.group(1), None
+            if "=>" in body:
+                body, role_raw = body.rsplit("=>", 1)
+                role = _role_label(role_raw, no)
+            forms = [f.strip() for f in body.split("|") if f.strip()]
+            if not forms:
+                nf.bad_lines += 1
+            elif role == KEEP_ROLE:
+                nf.keep.extend(forms)
+            else:
+                nf.values.append(ValueEntry(no, forms, role))
             continue
         role = None
         if "=>" in line:
@@ -203,6 +273,9 @@ def parse(path: Path, existing: dict[str, str] | None = None) -> NamesFile:
         if role == KEEP_ROLE:
             nf.keep.extend(a.text.strip() for a in aliases)
             nf.selected.discard(noted)
+            continue
+        if from_ai and not (noted and is_identifier(noted)):
+            nf.values.append(ValueEntry(no, [a.text.strip() for a in aliases], role))
             continue
         if noted and is_identifier(noted):
             # "509-555-0100 =>   # [PHONE-2]": the note says to redact it. A name matcher would
@@ -221,8 +294,8 @@ def assign_placeholders(nf: NamesFile, existing: dict[str, str]) -> None:
     the person (matched by their first alias), so adding someone to names.txt
     never renumbers the people already there, and old drafts still restore.
     """
-    by_role: dict[str, list[NameEntry]] = defaultdict(list)
-    for e in nf.entries:
+    by_role: dict[str, list[NameEntry | ValueEntry]] = defaultdict(list)
+    for e in [*nf.entries, *nf.values]:
         if e.role:
             by_role[e.role].append(e)
     for role, entries in by_role.items():
@@ -357,6 +430,7 @@ class Suggestion:
     mentions: int
     files: int
     category: str = "PERSON"
+    note: str = ""     # replaces "N mentions in M files" in the line's note (check's findings say where)
 
 
 # ── Whose save was last: names.state.json (opt-in profiles) ────────────────
@@ -508,11 +582,41 @@ def clean_suggestion(value: str, ordinary: set[str] = frozenset()) -> str:
     return v
 
 
-def _suggestion_line(s: Suggestion) -> str:
-    left = f"# {s.name} =>"
-    note = (f"# [{s.placeholder}], {s.mentions} mention{'' if s.mentions == 1 else 's'} "
-            f"in {s.files} file{'' if s.files == 1 else 's'}")
+def _suggestion_line(s: Suggestion, active: bool = False) -> str:
+    left = f"{'' if active else '# '}{s.name} =>"
+    if s.note:
+        note = f"# [{s.placeholder}], {s.note}"
+    else:
+        note = (f"# [{s.placeholder}], {s.mentions} mention{'' if s.mentions == 1 else 's'} "
+                f"in {s.files} file{'' if s.files == 1 else 's'}")
     return f"{left.ljust(_SUGGEST_COLUMN)}  {note}"
+
+
+IDENTIFIER_HELP = ("# Identifiers (numbers, addresses, emails, dates of birth) are listed WITHOUT \"# \": they are "
+                   "redacted. To leave one in, put \"# \" in front of it.")
+_BOILERPLATE.add(IDENTIFIER_HELP)
+
+
+def activate_identifiers(path: Path) -> int:
+    """Uncomment every commented-out identifier line (``run --redact-identifiers``): numbers,
+    addresses, emails and dates of birth become redacted until the user comments one out
+    again. People's lines are not touched. Returns how many lines changed. Written as the
+    tool's own change, not the user's save."""
+    if not path.is_file():
+        return 0
+    text = path.read_text(encoding="utf-8-sig")
+    out, changed = [], 0
+    for line in text.splitlines():
+        ph = note_placeholder(normalize_entry(line))
+        if (line.lstrip().startswith("#") and "=>" in line and ph and is_identifier(ph)
+                and line.rstrip() not in _BOILERPLATE and not line.startswith(SUGGEST_HEADER)):
+            line = re.sub(r"^(\s*)#\s?", r"\1", line, count=1)
+            changed += 1
+        out.append(line)
+    if changed:
+        path.with_suffix(".txt.bak").write_text(text, encoding="utf-8")
+        write_keeping_state(path, "\n".join(out) + "\n")
+    return changed
 
 
 def noted_placeholders(path: Path) -> set[str]:
@@ -523,9 +627,12 @@ def noted_placeholders(path: Path) -> set[str]:
                           if line.rstrip() not in _BOILERPLATE) if ph}
 
 
-def append_found(path: Path, found: list[Suggestion], profile_name: str) -> list[str]:
+def append_found(path: Path, found: list[Suggestion], profile_name: str, identifiers_active: bool = False,
+                 heading: str = "") -> list[str]:
     """Opt-in profiles: list every value the scan found that no names.txt line notes yet,
-    commented out and grouped by kind. Returns the placeholders added.
+    grouped by kind. People are commented out; with ``identifiers_active``, identifiers are
+    written uncommented (redacted unless the user comments them out). Returns the placeholders
+    added. ``heading`` replaces the NEW line's wording (check's findings say where they came from).
 
     Lines are matched to detections by the "# [PHONE-2]" note, so one value is listed once
     however it is spelled. Appends only: the user's own lines are never rewritten.
@@ -537,18 +644,22 @@ def append_found(path: Path, found: list[Suggestion], profile_name: str) -> list
     existing = path.read_text(encoding="utf-8-sig") if path.is_file() else ""
     today = date.today().isoformat()
     if OPT_IN_MARK in existing:
-        block = ["#", f"# NEW on {today} ({profile_name} profile): redacted until you save this file."]
+        block = ["#", f"# NEW on {today} ({profile_name} profile): "
+                      + (heading or "redacted until you save this file.")]
     else:
         block = [
             (SUGGEST_HEADER + OPT_IN_MARK).ljust(78, "─"),
             f"# What the scan found on {today} ({profile_name} profile). Nothing below is chosen yet:",
             *_OPT_IN_HELP,
         ]
+    if identifiers_active and any(s.category != "PERSON" for s in new):
+        block.append(IDENTIFIER_HELP)
     named = {c for _g, cats in _GROUPS for c in cats}
-    for heading, cats in _GROUPS:
+    for heading_line, cats in _GROUPS:
         group = [s for s in new if (s.category in cats if cats else s.category not in named)]
         if group:
-            block += [heading, *(_suggestion_line(s) for s in group)]
+            block += [heading_line, *(_suggestion_line(s, identifiers_active and s.category != "PERSON")
+                                      for s in group)]
     lead = "" if not existing else ("\n" if existing.endswith("\n") else "\n\n")
     with path.open("a", encoding="utf-8") as fh:
         fh.write(lead + "\n".join(block) + "\n")
@@ -759,12 +870,13 @@ class SpellingsResult:
 
 
 def add_spellings(path: Path, additions: list[tuple[str, str]], key_values: dict[str, list[str]],
-                  line_placeholders: dict[int, str] | None = None) -> SpellingsResult:
+                  line_placeholders: dict[int, str] | None = None, keep_comment: bool = False) -> SpellingsResult:
     """Add spellings to the names.txt line of each placeholder: [("PERSON-26", "Jane")].
 
-    The line is found as ``set_roles`` finds it. A commented-out line becomes active; its role
-    and note are kept. A placeholder that is only in the key gets a new line. All or nothing,
-    and a ``names.txt.bak`` is kept. Used by ``adopt`` so a value never has to be typed."""
+    The line is found as ``set_roles`` finds it. A commented-out line becomes active (with
+    ``keep_comment``, it stays commented out: the run adding an OCR spelling decides nothing);
+    its role and note are kept. A placeholder that is only in the key gets a new line. All or
+    nothing, and a ``names.txt.bak`` is kept. Used by ``adopt`` so a value never has to be typed."""
     text = path.read_text(encoding="utf-8-sig")
     ix = _NamesIndex(text, key_values, line_placeholders)
     lines = list(ix.lines)
@@ -794,11 +906,14 @@ def add_spellings(path: Path, additions: list[tuple[str, str]], key_values: dict
             seen = {a.casefold() for a in aliases}
             new = [v for v in dict.fromkeys(values) if v.casefold() not in seen]
             result.added += len(new)
-            if line.lstrip().startswith("#"):
+            commented = line.lstrip().startswith("#")
+            if commented and not keep_comment:
                 result.activated += 1
             role = _line_role(line)
             body = " | ".join([*aliases, *new])
             body = f"{body} => {role}" if role else f"{body} =>"
+            if commented and keep_comment:
+                body = "# " + body
             lines[target] = f"{body.ljust(_SUGGEST_COLUMN)}  {note}" if note else body
             result.lines.append(target + 1)
         else:

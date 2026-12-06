@@ -83,6 +83,8 @@ GLUED_ADDRESS_RE = re.compile(
     rf"(?<!\d)\d{{2,6}}(?:NE|NW|SE|SW|[NSEW])?(?:[A-Z][a-z]+){{1,3}}?(?:{_SUFFIX_ALTS})(?![a-z])"
 )
 PO_BOX_RE = re.compile(r"(?i)\bP\.?\s?O\.?\s?Box\s+\d+\b")
+# OCR of a form or an ID card: "POBOX132", "P0 B0X 77002", "PO 8OX 132".
+OCR_PO_BOX_RE = re.compile(r"(?<![A-Za-z])P\.?\s?[O0]\.?\s?[B8][O0]X\s?\d{1,6}\b", re.I)
 _COURT_WORDS = {"superior", "district", "supreme", "municipal", "appeals", "bankruptcy", "circuit", "county", "juvenile", "tax"}
 
 
@@ -91,7 +93,6 @@ _COURT_WORDS = {"superior", "district", "supreme", "municipal", "appeals", "bank
 _STATE = (r"(?:A[LKZR]|C[AOT]|D[EC]|FL|GA|HI|I[ADLN]|K[SY]|LA|M[EDAINSOT]|N[EVHJMYCD]|O[HKR]|PA|RI|S[CD]"
           r"|T[NX]|UT|V[TA]|W[AVIY]|PR|GU|VI|Wash(?:ington)?|WASH(?:INGTON)?)")
 ZIP4_RE = re.compile(rf"(?<![A-Za-z]){_STATE}\.?,?[ \t]*(?P<zip>\d{{5}}-\d{{4}})(?![\d-])")
-
 
 def addresses(text: str) -> Iterator[tuple[int, int, str, str]]:
     for m in ADDRESS_RE.finditer(text):
@@ -104,6 +105,9 @@ def addresses(text: str) -> Iterator[tuple[int, int, str, str]]:
         yield m.start(), m.end(), "ADDRESS", "regex:street-address (run together)"
     for m in PO_BOX_RE.finditer(text):
         yield m.start(), m.end(), "ADDRESS", "regex:po-box"
+    for m in OCR_PO_BOX_RE.finditer(text):
+        if not PO_BOX_RE.match(text, m.start()):
+            yield m.start(), m.end(), "ADDRESS", "regex:po-box (OCR)"
     for m in ZIP4_RE.finditer(text):
         yield m.start("zip"), m.end("zip"), "ADDRESS", "regex:zip+4"
 
@@ -119,14 +123,31 @@ _DATE = (
     rf"|{_MONTH}\s+\d{{1,2}}(?:st|nd|rd|th)?,?\s+\d{{4}}|\d{{1,2}}\s+{_MONTH},?\s+\d{{4}})"
 )
 DOB_RE = re.compile(
-    rf"(?i)\b(?:d\.?\s?o\.?\s?b\.?|date\s+of\s+birth|birth\s*date|birthday|born(?:\s+on)?)"
+    rf"(?i)(?<![a-z])(?:d\.?\s?[o0]\.?\s?b\.?|date\s+of\s+birth|birth\s*date|birthday|born(?:\s+on)?)"
     rf"\s*[:\-–]?\s*(?P<date>{_DATE})"
 )
 
 
+# A form's "Birth Date" column: the date can sit a line or two below its label, after other
+# fields. Within reach of a birth label, a numeric date whose year is at least 14 years back.
+_BIRTH_LABEL = re.compile(r"(?i)(?<![a-z])(?:b[il1]rth|d[o0]b(?![a-z]))")
+_NUMERIC_DATE = re.compile(
+    r"(?<![\d/])(?:0?[1-9]|1[0-2])[/.-](?:0?[1-9]|[12]\d|3[01])[/.-](?P<y>(?:19|20)\d{2})(?![\d/])"
+)
+_BIRTH_REACH = 250
+
+
 def dates_of_birth(text: str) -> Iterator[tuple[int, int, str, str]]:
+    import datetime
+
     for m in DOB_RE.finditer(text):
         yield m.start("date"), m.end("date"), "DOB", "regex:date-of-birth"
+    latest = datetime.date.today().year - 14
+    for lab in _BIRTH_LABEL.finditer(text):
+        window = text[lab.end():lab.end() + _BIRTH_REACH]
+        for d in _NUMERIC_DATE.finditer(window):
+            if int(d.group("y")) <= latest:
+                yield lab.end() + d.start(), lab.end() + d.end(), "DOB", "regex:date-of-birth (near a birth label)"
 
 
 # ── Ticket, case and account numbers ───────────────────────────────────────
@@ -161,6 +182,17 @@ PHONE_RE = re.compile(
 )
 # Washington's current driver licence format.
 WA_DL_RE = re.compile(r"\bWDL[A-Z0-9]{9}\b")
+# OCR of a licence card runs the number into its label or into the barcode digits after it
+# ("4dLICWDLA12BC345D6X", "DDWDLA12BC345D6X0811..."): WDL and nine or more letters and digits,
+# anywhere in a word.
+WA_DL_GLUED_RE = re.compile(r"WDL[A-Z0-9]{9,}", re.I)
+# OCR of a form reads the closing parenthesis as 1, l or |: "(5551555-0100".
+OCR_PHONE_RE = re.compile(r"(?<![\w(])\(\d{3}[1l|I]\s?\d{3}-\d{4}(?![\w-])")
+# An email address OCR ran together, losing the @ and the dot: "JANEEXAMPLEGMAILCOM".
+_MAIL_HOSTS = r"(?:GMAIL|YAHOO|HOTMAIL|OUTLOOK|ICLOUD|AOL|COMCAST|MSN|LIVE|PROTONMAIL)"
+GLUED_EMAIL_RE = re.compile(rf"(?<![\w@.])[A-Z0-9._%+-]{{3,40}}{_MAIL_HOSTS}\.?(?:COM|NET)(?!\w)", re.I)
+# "Last 4: 1234" after a card or account.
+LAST_FOUR_RE = re.compile(r"(?i)\blast[\s-]?(?:4|four)(?:\s+digits)?\s*[:#]?\s*(?P<d>\d{4})\b")
 
 
 # Emails, as a backstop to Presidio's recognizer, which only accepts public
@@ -203,11 +235,24 @@ def emails(text: str) -> Iterator[tuple[int, int, str, str]]:
 def phones(text: str) -> Iterator[tuple[int, int, str, str]]:
     for m in PHONE_RE.finditer(text):
         yield m.start(), m.end(), "PHONE", "regex:us-phone"
+    for m in OCR_PHONE_RE.finditer(text):
+        yield m.start(), m.end(), "PHONE", "regex:us-phone (OCR)"
 
 
 def driver_licenses(text: str) -> Iterator[tuple[int, int, str, str]]:
     for m in WA_DL_RE.finditer(text):
         yield m.start(), m.end(), "DRIVER-LICENSE", "regex:wa-driver-license"
+    for m in WA_DL_GLUED_RE.finditer(text):
+        if not WA_DL_RE.fullmatch(m.group(0)):
+            yield m.start(), m.end(), "DRIVER-LICENSE", "regex:wa-driver-license (run together)"
+
+
+def ocr_identifiers(text: str) -> Iterator[tuple[int, int, str, str]]:
+    """Emails OCR ran together without their @, and a card's last four digits."""
+    for m in GLUED_EMAIL_RE.finditer(text):
+        yield m.start(), m.end(), "EMAIL", "regex:email (OCR, run together)"
+    for m in LAST_FOUR_RE.finditer(text):
+        yield m.start("d"), m.end("d"), "CARD", "regex:card last four"
 
 
 # ── Vehicle identification numbers ─────────────────────────────────────────
@@ -293,7 +338,8 @@ def plates(text: str) -> Iterator[tuple[int, int, str, str]]:
             yield m.start(), m.end(), "PLATE", "regex:licence-plate"
 
 
-ALL = (handles, addresses, dates_of_birth, tickets, emails, phones, driver_licenses, vins, vins_near_label, plates)
+ALL = (handles, addresses, dates_of_birth, tickets, emails, phones, driver_licenses, vins, vins_near_label, plates,
+       ocr_identifiers)
 
 
 # ── Display names in email headers ─────────────────────────────────────────
@@ -363,12 +409,46 @@ CAPS_GLUED_ZIP4_RE = re.compile(rf"(?<=[A-Z]{{3}}){_STATE2}(?P<zip>\d{{5}}-\d{{4
 _GLUED_CITY_ZIP = re.compile(rf"[A-Z]{{3,}}{_STATE2}\d{{5}}")
 
 
+# A licence card or a title application, OCR'd: the street runs on into the city, state and
+# ZIP ("1234NFAKERSTFAKERTONWA98000"), the house number into the field label before it
+# ("B1234NFAKERST"), or a leading 5 is read as S ("S234NFAKERST"). The street part goes; the
+# city, state and five-digit ZIP stay, as everywhere else.
+CAPS_STREET_RUN_ON_RE = re.compile(
+    rf"(?<![0-9])[0-9S]\d{{2,5}}(?:NE|NW|SE|SW|[NSEW])?[A-Z]{{3,20}}?(?:{_CAPS_SUFFIX})"
+    rf"(?=[A-Z]{{3,30}}?{_STATE2}\d{{5}}(?!\d)|[^A-Za-z0-9]|$)"
+)
+
+
 def capitals_addresses(text: str, ocr: list[tuple[int, int]]) -> Iterator[tuple[int, int, str, str]]:
     for start, end in ocr:
+        seen = []
         for m in CAPS_GLUED_ADDRESS_RE.finditer(text, start, end):
+            seen.append(m.span())
             yield m.start(), m.end(), "ADDRESS", "regex:street-address (capitals, run together)"
+        for m in CAPS_STREET_RUN_ON_RE.finditer(text, start, end):
+            if not any(a <= m.start() < b for a, b in seen):
+                yield m.start(), m.end(), "ADDRESS", "regex:street-address (capitals, run on, OCR)"
         for m in CAPS_GLUED_ZIP4_RE.finditer(text, start, end):
             yield m.start("zip"), m.end("zip"), "ADDRESS", "regex:zip+4 (run together)"
+
+
+
+# For check only (never redacted by a run on its own): a street OCR ran together and glued to
+# what stood around it, with no city, state and ZIP after it to confirm it ("B1234NFAKERWAYCOLB").
+# Looser than the patterns above, so it can catch a part number that ends in "RD" or "ST"; check
+# lists what it finds in names.txt, where the user comments out what isn't an address.
+_LOOSE_STREET_SUFFIX = (r"(?:STREET|AVENUE|DRIVE|COURT|PLACE|ROAD|LANE|LOOP|BLVD|PKWY|HWY|CIR|TER|TRL|"
+                        r"WAY|AVE|ST|RD|LN|DR|CT|PL)")
+GLUED_STREET_RE = re.compile(
+    rf"(?<![^\s])[A-Z]?(?P<street>[0-9S]\d{{2,4}}(?:NE|NW|SE|SW|[NSEW])?[A-Z]{{3,20}}?{_LOOSE_STREET_SUFFIX})"
+    rf"(?=[A-Z]{{0,8}}(?![A-Za-z0-9]))")
+
+
+def glued_streets(text: str, ocr: list[tuple[int, int]]) -> Iterator[tuple[int, int, str, str]]:
+    """A run-together street in OCR text, for check. Yields the street part only."""
+    for start, end in ocr:
+        for m in GLUED_STREET_RE.finditer(text, start, end):
+            yield m.start("street"), m.end("street"), "ADDRESS", "regex:street (run together, glued, OCR; check only)"
 
 
 # ── Leftover long numbers (for "possible misses", not redacted) ────────────
@@ -402,4 +482,8 @@ def known_value_regex(value: str, category: str, min_chars: int = 3) -> re.Patte
     if not tokens or sum(len(t) for t in tokens) < min_chars:
         return None
     body = r"[\W_]{0,3}".join(re.escape(t) for t in tokens)
+    if len(tokens) == 1 and len(tokens[0]) >= 8 and re.search(r"\d", value) and re.search(r"[^\W\d_]", value):
+        # A run-together form with letters and digits ("1234NFAKERST") is how OCR leaves an
+        # address on a form, glued to what stood beside it ("B1234NFAKERST"): look inside words.
+        return re.compile(body, re.I)
     return re.compile(rf"(?<![^\W_]){body}(?![^\W_])", re.I)

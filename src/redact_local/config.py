@@ -45,6 +45,19 @@ class Profile:
     # than this, or more than this share of the page in ink OCR didn't read.
     copy_min_ocr_confidence: float = 0.80
     copy_max_unread_ink: float = 0.0002
+    # Blank a whole page that looks like a scanned driver licence or ID card (pipeline._withhold_pages).
+    withhold_id_pages: bool = True
+    # Opt-in: list identifiers (phones, emails, addresses, dates of birth, ID and account numbers)
+    # in names.txt uncommented, so they are redacted unless the user comments a line out.
+    # People stay opt-in (commented out until the user uncomments them).
+    identifiers_redacted: bool = True
+    # After writing the output, look for what was missed (check), list it in names.txt, and
+    # redo the output once so what was found is redacted.
+    check_after_run: bool = True
+    # Local AI review in check (localai.py): "auto" (when Ollama answers), "on" or "off".
+    local_ai: str = "off"
+    local_ai_model: str = "qwen3.5:9b"
+    local_ai_port: int = 11434
 
 
 def config_dir(override: str | os.PathLike | None = None) -> Path:
@@ -109,6 +122,12 @@ def load_profile(name: str, cfg: Path) -> Profile:
         copies=copies,
         copy_min_ocr_confidence=float(merged.get("copy_min_ocr_confidence", 0.80)),
         copy_max_unread_ink=float(merged.get("copy_max_unread_ink", 0.0002)),
+        withhold_id_pages=bool(merged.get("withhold_id_pages", True)),
+        identifiers_redacted=bool(merged.get("identifiers_redacted", True)),
+        check_after_run=bool(merged.get("check_after_run", True)),
+        local_ai=str(merged.get("local_ai", "off")).lower(),
+        local_ai_model=str(merged.get("local_ai_model", "qwen3.5:9b")),
+        local_ai_port=int(merged.get("local_ai_port", 11434)),
     )
 
 

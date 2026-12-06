@@ -197,9 +197,9 @@ def test_files_with_values_left_in_are_named_partly_redacted(tmp_path):
     run(m)                                              # client profile: opt-in
     names_txt = m / "_redact" / "names.txt"
     body = names_txt.read_text(encoding="utf-8")
-    ssn_line = next(line for line in body.splitlines() if "[SSN-1]" in line)
-    body = body.replace(f"# {OTHER} =>", f"{OTHER} => WITNESS").replace(ssn_line, ssn_line[2:])
-    names_txt.write_text(body, encoding="utf-8")        # the phone number's line stays commented: left in
+    phone_line = next(line for line in body.splitlines() if "[PHONE-1]" in line)
+    body = body.replace(f"# {OTHER} =>", f"{OTHER} => WITNESS").replace(phone_line, f"# {phone_line}")
+    names_txt.write_text(body, encoding="utf-8")        # the phone number's line commented out: left in
     run(m)
     check.run_check(m, CONFIG)
     dest = tmp_path / "Published"

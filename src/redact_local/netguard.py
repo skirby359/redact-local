@@ -141,6 +141,21 @@ def uninstall() -> None:
         _installed = False
 
 
+def open_loopback(port: int, timeout: float | None = None) -> socket.socket:
+    """A TCP connection to 127.0.0.1:``port``, made past the guard. The only way out: the
+    address is fixed, by number, so no name is looked up and nothing leaves the machine.
+    Used for a model served on this computer (localai.py)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    connect = _originals.get("socket.connect", socket.socket.connect) if _installed else socket.socket.connect
+    try:
+        connect(sock, ("127.0.0.1", int(port)))
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
 def is_installed() -> bool:
     return _installed
 

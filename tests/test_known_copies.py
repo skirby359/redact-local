@@ -61,7 +61,8 @@ def test_a_selected_identifier_line_redacts_every_copy_and_the_forms_typed_on_it
     run(m)
     line, ph = _address_line(names_txt)
     # The user uncomments the address and adds a form the detector never finds.
-    value, note = line[2:].split("=>", 1)
+    assert not line.startswith("#")                     # identifiers are listed uncommented
+    value, note = line.split("=>", 1)
     _user_edit(names_txt, line, f"{value.rstrip()} | Fakewoodplex =>{note}")
     run(m)
     out = _out(m)
@@ -74,7 +75,7 @@ def test_a_value_left_in_is_not_spread(tmp_path):
     m, names_txt = _matter(tmp_path)
     run(m)
     line, _ph = _address_line(names_txt)
-    _user_edit(names_txt, line, line.replace("=>", " =>", 1))   # a save that selects nothing
+    _user_edit(names_txt, line, f"# {line}")                 # the user comments it out: left in
     result = run(m)
     out = _out(m)
     assert "1234 Fakewood Ave NE" in out["a"] and "1234 fakewood ave ne" in out["b"]
@@ -94,8 +95,11 @@ def test_a_handle_spreads_only_with_its_at_sign():
 def test_adopt_takes_a_known_identifier_finding(tmp_path):
     m, names_txt = _matter(tmp_path)
     run(m)
-    _line, ph = _address_line(names_txt)
-    assert ph not in names.parse(names_txt).identifier_forms          # listed, commented out
+    line, ph = _address_line(names_txt)
+    # Commented out by a tool write, not the user's save: listed, still redacted until the user saves.
+    names.write_keeping_state(names_txt, names_txt.read_text(encoding="utf-8").replace(line, f"# {line}"))
+    run(m)
+    assert ph not in names.parse(names_txt).identifier_forms
     # A copy the run never saw (as if added to the output by hand): check reports it.
     p = next((m / "redacted").rglob("b*.txt"))
     p.write_text(p.read_text(encoding="utf-8") + "\nAlso 1234 Fakewood-Ave-NE.\n", encoding="utf-8")

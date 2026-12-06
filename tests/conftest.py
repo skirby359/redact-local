@@ -10,6 +10,12 @@ from redact_local import netguard
 
 netguard.install()
 
+import os as _os  # noqa: E402
+
+# Tests never ask a real model (Ollama may be running on this machine). The local AI tests
+# turn it on against a fake server.
+_os.environ["REDACT_LOCAL_AI"] = "off"
+
 import atexit  # noqa: E402
 import os  # noqa: E402
 import shutil  # noqa: E402

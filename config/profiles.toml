@@ -90,6 +90,35 @@ opt_in = false
 # the date, unless it is an ordinary English word. Delete the line if it is wrong.
 seed_client_from_folder = true
 
+# Blank a whole page that looks like a scanned driver licence or ID card: a short page with
+# an ID title and several of its field labels (DOB, EXP, SEX, HGT, EYES...). The output shows
+# [WITHHELD-PAGE-ID] for it. Any other page can be blanked from names.txt with a line like
+#   PAGES 6-7: Loan docs
+# (page numbers, or ALL, then a colon and part of the file's name).
+withhold_id_pages = true
+
+# Opt-in profiles: identifiers (phone numbers, emails, addresses, dates of birth, licence,
+# SSN, card and account numbers, VINs, plates) are listed in names.txt UNcommented, so they
+# are redacted unless you comment a line out. People are still listed commented out.
+identifiers_redacted = true
+
+# After writing the output, run check, list what it finds in names.txt (OCR spellings onto
+# the value's own line, new identifiers as new lines), and write the output again so those
+# are redacted. One command does it all; 'redact-local check' still works on its own.
+check_after_run = true
+
+# Local AI review, part of check: a language model running on this computer in Ollama reads
+# the redacted output and points at personal data the detectors missed (OCR-garbled
+# addresses and phones, account numbers, a name in a form block). What it finds goes into
+# names.txt like check's other findings. It connects to 127.0.0.1 only. "auto": use it when
+# Ollama answers; "on": the same, but the run says loudly when it can't; "off": never.
+# The environment variable REDACT_LOCAL_AI=off|on|auto overrides this.
+# Off by default: on its first real matter the user kept 6 of its 95 suggestions, so it cost
+# more review than it saved.
+local_ai = "off"
+local_ai_model = "qwen3.5:9b"
+local_ai_port = 11434
+
 # Leave the case name inside a legal citation alone ("State v. Example,
 # 123 Wn.2d 456"). The reporter/statute part of a citation is always kept.
 protect_citation_names = false

@@ -26,6 +26,7 @@ PREFIX = {
     "SSN": "SSN", "DRIVER-LICENSE": "DRIVER-LICENSE", "CARD": "CARD", "IBAN": "IBAN",
     "IP": "IP", "ADDRESS": "ADDRESS", "DOB": "DOB", "TICKET": "TICKET", "VIN": "VIN", "PLATE": "PLATE",
     "LOCATION": "PLACE", "ORG": "ORG", "DATE": "DATE", "NRP": "GROUP",
+    "VALUE": "VALUE",   # a names.txt "VALUE:" line without a role
 }
 FIELDS = ["placeholder", "category", "value", "ident", "primary"]
 PLACEHOLDER_RE = re.compile(r"\[([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*)\]")

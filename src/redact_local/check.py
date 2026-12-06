@@ -16,7 +16,10 @@ run reads an original (text layer and OCR), and their metadata is searched too, 
    "JANE' [PERSON-3]"): usually the half of the name nobody listed.
 4. Shapes: the run's own pattern detectors (addresses, VINs, plates, emails, phones...) run
    again over the output, plus SSNs and card numbers.
-5. names.txt problems: one role on several lines (numbered as different people), a role typed
+5. Local AI (localai.py): a model running on this computer reads the output and points at
+   personal data the detectors missed. Each item must be found in the text; then it is a
+   finding like the others. Off, or skipped with a note, when no model is running.
+6. names.txt problems: one role on several lines (numbered as different people), a role typed
    on a line that is still commented out, two lines carrying the same suggestion note.
 
 Ordinary English words, keep-list terms, form labels and citations are skipped.
@@ -54,7 +57,7 @@ from redact_local.pipeline import COPIES, OUT_NAME, PRIVATE, matter_paths
 from redact_local.placeholders import Registry
 
 CHECK_TXT, CHECK_JSON, CHECK_OK = "check.txt", "check.json", "check-ok.json"
-GATED = ("known", "neighbour", "word", "shape")   # possible personal data: publish waits on these
+GATED = ("known", "neighbour", "word", "shape", "ai")   # possible personal data: publish waits on these
 _PH = re.compile(r"\[([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*)\]")
 _CONTACT_SUFFIX = re.compile(r"-(?:EMAIL|PHONE|HANDLE)(?:-\d+)?$")
 _NOTE = re.compile(r"#\s*\[([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*)\]")
@@ -79,7 +82,7 @@ class Hit:
 @dataclass
 class Finding:
     id: str
-    kind: str                # known | word | neighbour | shape | names
+    kind: str                # known | word | neighbour | shape | ai | names
     placeholder: str = ""    # whose it is, if anyone's
     names_line: int = 0      # names.txt line, if known
     category: str = ""
@@ -110,6 +113,7 @@ class CheckResult:
     copies_unreadable: int = 0
     metadata_findings: int = 0   # findings in a copy's metadata
     marked: int = 0          # findings this call marked reviewed (--ok)
+    ai: object = None        # localai.Status, or None when the review is off
 
     def of(self, kind: str) -> list[Finding]:
         return [f for f in self.findings if f.kind == kind]
@@ -193,10 +197,15 @@ def current_lines(names_path: Path, registry: Registry) -> dict[int, str]:
     out = {}
     if not names_path.is_file():
         return out
-    for e in names.parse(names_path).entries:
+    nf = names.parse(names_path)
+    for e in nf.entries:
         ph = e.placeholder_base or registry.by_ident.get(ident_for("PERSON", e.canonical))
         if ph:
             out[e.line_no] = ph
+    for v in nf.values:
+        ph = v.placeholder_base or registry.by_ident.get(ident_for("VALUE", v.canonical))
+        if ph:
+            out[v.line_no] = ph
     return out
 
 
@@ -284,6 +293,10 @@ def _names_lines(names_path: Path, registry: Registry) -> list[tuple[int, str, b
         if raw.rstrip() in names._BOILERPLATE or raw.startswith(names.SUGGEST_HEADER) or not raw.strip():
             continue
         active = not raw.lstrip().startswith("#")
+        if names._PAGES_LINE.match(raw.strip()):
+            continue              # "PAGES 6-7: Loan docs": pages to blank, not a person
+        if _is_value_line(raw):
+            continue              # a value matched whole (_value_lines), not a person
         aliases, _note = names._line_parts(names.normalize_entry(raw))
         if not aliases or (not active and "=>" not in raw):
             continue              # a plain comment, not a person line
@@ -293,10 +306,37 @@ def _names_lines(names_path: Path, registry: Registry) -> list[tuple[int, str, b
     return out
 
 
+def _is_value_line(raw: str) -> bool:
+    body = raw.strip().lstrip("#").strip()
+    return bool(names._VALUE_LINE.match(body)) or names._FROM_AI.search(raw) is not None
+
+
+def _value_lines(names_path: Path, registry: Registry) -> list[tuple[int, str, bool, list[str], str]]:
+    """(line number, placeholder now, active, forms, placeholder in the line's note) for each
+    line matched whole: "VALUE:" lines and the local AI's lines."""
+    if not names_path.is_file():
+        return []
+    current = current_lines(names_path, registry)
+    out = []
+    for no, raw in enumerate(names_path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        if not _is_value_line(raw):
+            continue
+        active = not raw.lstrip().startswith("#")
+        noted = names.note_placeholder(names.normalize_entry(raw)) or ""
+        body = names._INLINE_COMMENT.sub("", " " + raw.strip().lstrip("#").strip()).strip()
+        m = names._VALUE_LINE.match(body)
+        body = m.group(1) if m else body
+        body = body.rsplit("=>", 1)[0] if "=>" in body else body
+        forms = [names._strip_quotes(f) for f in body.split("|") if f.strip()]
+        out.append((no, current.get(no, ""), active, forms, noted))
+    return out
+
+
 def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = False) -> CheckResult:
     """``ok``: finding ids (or kinds) from the last check to mark reviewed first; ``clear_ok``:
     drop every reviewed mark first."""
     from redact_local import detect
+    from redact_local.detect import ident_for, ocr_ranges
 
     matter, _scope = matter_paths(path)
     private, out_dir = matter / PRIVATE, matter / OUT_NAME
@@ -323,6 +363,7 @@ def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = F
     docs += copy_docs
     person_phs = {ph for ph, cat in registry.category.items()
                   if cat in {"PERSON", "NAME"} and not _CONTACT_SUFFIX.search(ph)}
+    person_phs -= {noted for _no, _ph, _a, _f, noted in _value_lines(names_path, registry)}
     lines = _names_lines(names_path, registry)
     line_of_ph, line_of_value = {}, {}
     for no, ph, active, aliases, _role in lines:
@@ -356,11 +397,25 @@ def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = F
 
     # 1. Known values: key spellings and names.txt aliases.
     values: dict[str, tuple[str, str, str]] = {}      # casefold -> (value, placeholder, category)
+    vlines = _value_lines(names_path, registry)
+    # A line the local AI wrote as a person line before its finds became VALUE lines: the key still
+    # holds the single words a person line redacted, which are not to be looked for any more.
+    stale = {noted for _no, ph, _a, _f, noted in vlines if noted and noted != ph}
+    # A VALUE placeholder exists only through its line: commented out or gone, the value is left
+    # in on purpose (a "# VALUE:" line has no "=>" or note, so the opt-in state doesn't list it).
+    active_values = {ph for _no, ph, active, _f, _n in vlines if active and ph}
+    stale |= {ph for ph, cat in registry.category.items() if cat == "VALUE" and ph not in active_values}
+    for _no, ph, active, forms, _noted in vlines:
+        if active:
+            for v in forms:
+                values.setdefault(v.casefold(), (v, ph, "VALUE"))
     for ph, spellings in key_spellings(registry).items():
+        if ph in stale:
+            continue
         for v in spellings:
             values.setdefault(v.strip().casefold(), (v.strip(), ph, registry.category.get(ph, "")))
     for _no, ph, _active, aliases, role in lines:
-        if role.upper() == names.KEEP_ROLE:
+        if role.upper() == names.KEEP_ROLE or ph in stale:
             continue
         for a in aliases:
             kind = names._classify(a).kind
@@ -449,23 +504,38 @@ def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = F
                 f.hits.append(d.hit(a, a + len(grp.group(1))))
 
     # 4. Shapes the run's detectors find again, plus SSNs and card numbers.
+    skips: dict[str, list[tuple[int, int]]] = {}
+    shape_spans: dict[str, list[tuple[int, int]]] = defaultdict(list)
     for d in docs:
-        skip = words.keep_spans(d.masked)
+        skip = skips[d.rel] = words.keep_spans(d.masked)
         name_spans, number_spans = citations.citation_spans(d.masked)
         skip += name_spans + number_spans
         if profile.protect_case_numbers:
             skip += citations.case_number_spans(d.masked)
+        # Where OCR read the text: from the unmasked text, since masking blanks the "[OCR]" marker.
+        # Masking keeps every offset, so the ranges fit the masked text too.
+        ocr = ocr_ranges(d.text)
         hits = [(a, b, cat) for det in patterns.ALL for a, b, cat, _n in det(d.masked)]
+        hits += [(a, b, cat) for a, b, cat, _n in patterns.capitals_addresses(d.masked, ocr)]
+        hits += [(a, b, cat) for a, b, cat, _n in patterns.glued_streets(d.masked, ocr)
+                 if not any(a < h1 and h0 < b for h0, h1, _c in hits)]
         hits += [(m.start(), m.end(), "SSN") for m in _SSN.finditer(d.masked)]
         hits += [(m.start(), m.end(), "CARD") for m in _CARD.finditer(d.masked) if _luhn(m.group(0))]
         for a, b, cat in hits:
             if any(s0 <= a and b <= s1 for s0, s1 in skip) or in_left(d.rel, a, b):
                 continue
             value = d.masked[a:b]
+            if left_in and registry.by_ident.get(ident_for(cat, value)) in left_in:
+                continue      # another spelling of a value left in on purpose
             f = finding("shape", (cat, re.sub(r"\s+", " ", value).casefold()), category=cat, value=value)
             f.hits.append(d.hit(a, b))
+            shape_spans[d.rel].append((a, b))
 
-    # 5. names.txt problems (described by line number only).
+    # 5. Local AI.
+    ai_status = _ai_review(profile, private, names_path, docs, words, registry, values, left_in, left_spans,
+                           skips, known_spans, shape_spans, finding)
+
+    # 6. names.txt problems (described by line number only).
     roles = defaultdict(list)
     notes = defaultdict(list)
     for no, ph, active, _aliases, role in lines:
@@ -490,7 +560,7 @@ def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = F
             finding("names", (tuple(nos), "note"), placeholder=ph, names_line=nos[0],
                     note=f"lines {', '.join(map(str, nos))} both came from [{ph}]: probably one person spelled two ways")
 
-    order = {"known": 0, "neighbour": 1, "word": 2, "shape": 3, "names": 4}
+    order = {"known": 0, "neighbour": 1, "word": 2, "shape": 3, "ai": 4, "names": 5}
     findings.sort(key=lambda f: (order[f.kind], -len(f.hits), f.placeholder, f.category))
     for n, f in enumerate(findings, 1):
         f.id = f"F{n}"
@@ -501,7 +571,88 @@ def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = F
     meta = sum(1 for f in findings if any(h.file.endswith(METADATA_SUFFIX) for h in f.hits))
     return CheckResult(matter, len(docs) - len(copy_docs) + n_copies, findings, skipped, report, data,
                        left_in=len(left_in), copies=n_copies, copies_unreadable=unreadable, metadata_findings=meta,
-                       marked=marked)
+                       marked=marked, ai=ai_status)
+
+
+# A placeholder anywhere in a model's item: "[ADDRESS-2] FAKERTON WA" is looked for as "FAKERTON WA".
+_PH_SPLIT = re.compile(r"\[[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*\]")
+_COMMENTED_VALUE = re.compile(r"^\s*#\s*VALUES?\s*:\s*(.*)$", re.I)
+
+
+def _commented_values(names_path: Path) -> list[str]:
+    """The forms on "# VALUE: ..." lines: values the user leaves in."""
+    out = []
+    if not names_path.is_file():
+        return out
+    for raw in names_path.read_text(encoding="utf-8-sig").splitlines():
+        m = _COMMENTED_VALUE.match(raw)
+        if not m:
+            continue
+        body = names._INLINE_COMMENT.sub("", " " + m.group(1)).strip()
+        body = body.rsplit("=>", 1)[0] if "=>" in body else body
+        out += [f.strip() for f in body.split("|") if f.strip()]
+    return out
+
+
+def _ai_review(profile, private, names_path, docs, words, registry, values, left_in, left_spans, skips,
+               known_spans, shape_spans, finding):
+    """Stage 5: ask the local model about each output file (not the copies read back: same
+    text). Returns the review's Status, or None when it is off."""
+    from redact_local import localai
+    from redact_local.detect import ident_for
+
+    s = localai.settings(profile)
+    if s.mode == "off":
+        return None
+    reviewer = localai.Reviewer(s, private / "cache" / "ai")
+    left_values = [v for v in _commented_values(names_path)]
+    left_forms = {v.casefold() for v, ph, _c in values.values() if ph in left_in} | {v.casefold() for v in left_values}
+    for d in docs:
+        if d.rel.startswith(COPIES):
+            continue
+        spans = list(left_spans[d.rel])
+        for v in left_values:
+            rx = patterns.known_value_regex(v, "VALUE", min_chars=2)
+            spans += [m.span() for m in (rx.finditer(d.masked) if rx else ())]
+        taken = spans + skips.get(d.rel, []) + known_spans[d.rel] + shape_spans[d.rel]
+        start = d.text.find("\n") + 1 if d.text.startswith("[redact-local ") else 0
+        for c0, c1 in localai.chunks(d.text, start):
+            items = reviewer.items(d.text[c0:c1])
+            if items is None:
+                return reviewer.status          # the model can't be asked: the reason is in the status
+            for it in items:
+                reviewer.status.items += 1
+                cat = localai.CATEGORY.get(it["kind"], "OTHER")
+                found = False
+                for piece in _PH_SPLIT.split(it["text"]):
+                    piece = piece.strip(" \t\r\n,;:/.-")
+                    tokens = re.findall(r"[^\W_]+", piece)
+                    alnum = "".join(tokens)
+                    if len(alnum) < 4 or (alnum.isdigit() and len(alnum) < 5):
+                        continue
+                    if all(words.skip_word(t) for t in tokens if not t.isdigit()) and not any(t.isdigit() for t in tokens):
+                        continue          # ordinary words, labels and keep-list terms only
+                    if cat == "PERSON" and len(tokens) > 4:
+                        continue          # five words or more: a business or a phrase, not a name
+                    if cat not in {"PERSON", "ADDRESS", "EMAIL"} and not any(c.isdigit() for c in alnum):
+                        continue          # an "account number" with no digit is a word
+                    if words.kept(piece) or piece.casefold() in left_forms:
+                        continue
+                    if left_in and registry.by_ident.get(ident_for(cat, piece)) in left_in:
+                        continue
+                    rx = patterns.known_value_regex(piece, "VALUE", min_chars=4)
+                    for m in (rx.finditer(d.masked, c0, c1) if rx else ()):
+                        found = True
+                        a, b = m.span()
+                        if any(a < t1 and t0 < b for t0, t1 in taken):
+                            continue
+                        f = finding("ai", (cat, " ".join(re.findall(r"[^\W_]+", m.group(0).casefold()))),
+                                    category=cat, value=m.group(0))
+                        f.hits.append(d.hit(a, b))
+                        taken.append((a, b))
+                if not found:
+                    reviewer.status.dropped += 1
+    return reviewer.status
 
 
 METADATA_SUFFIX = " [metadata]"
@@ -562,6 +713,7 @@ _KIND_TEXT = {
     "neighbour": "capitalized word next to a person's placeholder",
     "word": "word of a person's name on its own",
     "shape": "identifier shape",
+    "ai": "possible personal data (local AI)",
     "names": "names.txt problem",
 }
 
@@ -592,7 +744,7 @@ def _write(report: Path, data: Path, matter: Path, docs, findings: list[Finding]
             head += f"  [{f.placeholder}]"
         if f.names_line:
             head += f"  (on names.txt line {f.names_line})"
-        if f.category and f.kind == "shape":
+        if f.category and f.kind in {"shape", "ai"}:
             head += f"  {f.category}"
         if f.reviewed:
             head += "  (marked reviewed)"

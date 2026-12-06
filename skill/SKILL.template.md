@@ -19,17 +19,20 @@ Follow them exactly.
 
 1. **Never open, read, list, search, grep or print anything inside the input folder or
    its `_redact` subfolder.** That includes `names.txt`, `keep.txt`, `key.csv`,
-   `review.html`, `manifest.json`, `run.log`, `check.txt`, `check.json`, the court
-   copies in `_redact\court\` and the redacted copies in `_redact\copies\`. Don't `ls` the input folder either:
+   `review.html`, `manifest.json`, `run.log`, `check.txt`, `check.json`, the OCR cache in
+   `_redact\cache\`, the court copies in `_redact\court\` and the redacted copies in
+   `_redact\copies\`. Don't `ls` the input folder either:
    file names can contain names. Don't run a recursive search from any folder that
-   contains it. **There are two exceptions: the output folder, `<folder>\redacted\`**
-   (rule 4), **and the drafts folder, `<folder>\_drafts\`** (rule 5).
+   contains it. **There are three exceptions: the output folder, `<folder>\redacted\`**
+   (rule 4), **the drafts folder, `<folder>\_drafts\`** (rule 5), **and the public folder,
+   `<folder>\_public\`** (rule 10).
    Go to each by its full path; never list the input folder to find
    it, and keep any search inside it.
 2. **Run the CLI and report only what it prints**: counts and paths.
 3. **Tell the user to open `review.html` themselves** and check it. Never open it.
 4. **Read `<folder>\redacted\` only after the user confirms they've reviewed it, and
-   after `check` has run on the latest output.** It holds text only. Reading
+   after a check has run on the latest output** (a full `run` checks its own output; a run
+   with `--no-check` or on a single file or subfolder doesn't, so run `check` then). It holds text only. Reading
    `_summary.json` there is fine at any time (counts only). Use the "Output
    folder:" path the CLI printed. Matters run before 0.2.0 have an older copy beside the
    folder, `<folder> - redacted\`. When the CLI reports one, tell the user they can delete
@@ -52,6 +55,16 @@ Follow them exactly.
    and a write of yours would look like the user's save. Change it only through `roles`
    and `adopt`, which keep that distinction. `roles PERSON-9=` uncomments a line (redact
    it, no role); `roles PHONE-3=` does the same for an identifier.
+10. **`<folder>\_public\` holds documents that are already on the public record**: filed
+    pleadings and declarations, recorded instruments, published notices. The user puts
+    them there. A run never reads that folder and nothing in it is redacted, so you may
+    list it and read what is in it as it is. **Never move, copy or save a file into
+    `_public` yourself**, and never suggest it for a document that is sealed, filed under
+    a confidentiality rule, or not yet filed: only the user decides what is public. Reading
+    a filed document shows you the real names of the people in it. Keep using the
+    placeholders in drafts, and don't carry a name you learned there into anything you
+    write about the non-public files. When the folder exists, `run` prints
+    "Public folder: ... (not read as input, not redacted ...)".
 
 ## Commands
 
@@ -63,6 +76,9 @@ The CLI runs from its own venv, with `-I` so nothing in the current folder is im
 "{{PYTHON}}" -I -m redact_local run "<folder>" --profile court-records
 "{{PYTHON}}" -I -m redact_local run "<folder>" --convert
 "{{PYTHON}}" -I -m redact_local run "<folder>" --no-copies
+"{{PYTHON}}" -I -m redact_local run "<folder>" --no-check
+"{{PYTHON}}" -I -m redact_local run "<folder>" --no-cache
+"{{PYTHON}}" -I -m redact_local run "<folder>" --redact-identifiers
 "{{PYTHON}}" -I -m redact_local run "<folder>" --profile strict --suggest-names
 "{{PYTHON}}" -I -m redact_local roles "<folder>" PERSON-4=OWNER PERSON-2=SHOP PERSON-9=KEEP
 "{{PYTHON}}" -I -m redact_local restore "<draft.md|.txt|.docx>" --matter "<folder>"
@@ -75,17 +91,32 @@ The CLI runs from its own venv, with `-I` so nothing in the current folder is im
 "{{PYTHON}}" -I -m redact_local profiles
 ```
 
+**A full `run` checks its own output** and writes what it finds into `names.txt`: a known
+value written another way goes onto that value's own line (keeping its state), and a word
+beside or of a person's name, or an identifier shape, gets a new line, **uncommented**
+(redacted), under a `# FOUND BY CHECK` heading. Then it writes the output again (OCR comes
+from `_redact\cache\`, so that is quick) and prints a "Check (run as part of this run):"
+section: relay it, including the names.txt line numbers. The user puts `# ` in front of any
+of those lines to leave the value in. Only findings it couldn't place stay open.
+
 `check` looks for what the run left in the output: known spellings from the key and
 names.txt, a capitalized word beside a person's placeholder, a word of a person's name on
-its own, identifier shapes, and names.txt problems. It prints finding ids (`F4`),
+its own, identifier shapes, what a **local AI model** points at (off by default; only when
+the user turns it on), and names.txt problems. The local AI review runs only on this computer: Ollama on `127.0.0.1`, nothing sent
+elsewhere. It reads each output page and names personal data the detectors missed (garbled
+OCR addresses and phones, account numbers); each item must be found in the text. A run
+puts its findings into names.txt like the others (names as person lines, the rest as
+`VALUE:` lines, noted "found by local AI"). Relay the "Local AI review" line: if it says
+"not run", say why, and that this matter had no second reader before you read it. A clean
+AI review lowers the risk; it is not clearance. Still count shapes yourself before reading
+scanned loan, ID or credit pages. It prints finding ids (`F4`),
 placeholders, names.txt line numbers and counts; the text is in `_redact\check.txt`, for
 the user. Exit 5 means something is open (not fixed, not marked reviewed). `adopt <folder> F4` adds that finding's word to
 the person's names.txt line (activating a commented one, which redacts that person). For a
 "known value" finding on an address, phone or other identifier (`[ADDRESS-2]`), it adds the
 form to that identifier's line instead: a run redacts every copy of each form on an active
 identifier line, and every other copy of an identifier it redacts anywhere, in any case and
-with any punctuation between the words. A finding from an identifier shape has no line;
-the user adds it to names.txt. Values
+with any punctuation between the words. Values
 the user left in on purpose are not findings; `check` prints how many. `where` prints the line a
 placeholder is on now. Line numbers move when `roles` merges lines: look them up with
 `where` before telling the user a line number.
@@ -114,7 +145,8 @@ reviewed, or if the destination is inside the matter: relay the reason and the f
 destination path is the user's to choose.
 
 `check <folder> --ok F3 F7` (or a kind: `--ok neighbour`) marks findings reviewed: fine as
-they are. **Run it only with the ids or kinds the user names, after they say they have read
+they are. It is for findings with no names.txt line; for the rest, the user comments the
+line out instead. **Run it only with the ids or kinds the user names, after they say they have read
 those findings in `check.txt`.** Never choose them yourself, and never mark findings to get
 past `publish`. A marked finding reopens if it turns up somewhere new.
 
@@ -156,12 +188,26 @@ the git commit. `+changes` after the commit means the run used uncommitted code.
 when the user asks which version produced a run.
 
 Profiles:
-- `client` (default) is **opt-in**. `names.txt` lists every value the scan found (people
-  and identifiers), commented out. A value is redacted only when the user uncomments its
-  line; **a line left commented out is left in the output** once the user has changed and
-  saved the file. Until then, and for values a later run adds, everything listed stays
+- `client` (default) is **opt-in for people**. `names.txt` lists every value the scan
+  found: **people commented out, identifiers (numbers, addresses, emails, dates of birth)
+  uncommented**. **A line commented out is left in the output** once the user has changed
+  and saved the file. Until then, and for values a later run adds, everything listed stays
   redacted. So the output can contain real names and numbers the user chose to leave in:
-  that is expected, not a leak to report.
+  that is expected, not a leak to report. Matters from before 0.4.0 have their identifier
+  lines commented out; `run --redact-identifiers` uncomments them all once. **Ask the user
+  before using it**: it undoes any identifier they left in on purpose.
+- In every profile, a page that reads as an ID card is blanked whole
+  (`[WITHHELD-PAGE-ID]`), and so is any page a names.txt `PAGES` line names
+  (`PAGES 6-7: Loan docs`, `PAGES ALL: licence scan`; the text after the colon matches the
+  file's path). Relay the "Pages blanked whole" line. A user who wants pages withheld adds
+  the PAGES line themselves (rule 9). When a page holds facts the case needs, suggest
+  redacting its fields with `VALUE` lines instead of blanking it.
+- A line the user types is read as a person and also matched word by word. For a value that
+  isn't a person and that no detector found (an employer, an account or policy number, a
+  credit score, an income), the user adds a `VALUE` line, which redacts the text exactly as
+  typed and never splits it: `VALUE: Fakerton Widget Works => EMPLOYER`, or
+  `VALUE: Credit score 712 => CREDIT-SCORE` so the number is redacted only beside its label.
+  Without a role the placeholder is `[VALUE-n]`. Never suggest a plain line for such a value.
 - `strict` redacts every detection whatever `names.txt` says. Voter data always uses it.
 - `court-records` keeps judges, counsel and citations; still removes contact details and
   IDs.
@@ -171,39 +217,35 @@ Choosing a profile other than the default is the user's call. Ask; don't pick it
 ## Workflow
 
 1. **Run** the CLI on the matter folder. Relay the counts and the paths it prints,
-   including the two opt-in lines: "Left in (commented out in names.txt)" and "NEW,
-   redacted until you change and save names.txt". The user doesn't need to write
-   `names.txt` first: the run creates `<folder>\_redact\names.txt` and lists what it
-   found, **commented out**. Every later run adds what it finds new, under a NEW heading.
+   including the two opt-in lines ("Left in (commented out in names.txt)" and "NEW,
+   redacted until you change and save names.txt") and the "Check (run as part of this
+   run):" section. The user doesn't need to write `names.txt` first: the run creates
+   `<folder>\_redact\names.txt` and lists what it found. Every later run adds what it finds
+   new, under a NEW heading.
    If the run says "an active CLIENT line was added", it took the first word of the
    folder name as the client's surname: tell the user to add the first name to that line,
    or delete the line if it is wrong.
    If the run says names.txt was "written before opt-in", the matter still redacts
    everything; `--convert` switches it, and that is the user's call.
-2. **The user edits `names.txt`**: deletes the `# ` in front of each value to redact, adds
-   a role after `=>` for a person if they want one (`Jane Example => CLIENT`, so the
-   output says `[CLIENT]` instead of `[PERSON-3]`), leaves the rest commented out, and
-   **saves**. Tell them plainly that what stays commented out will be in the output you
-   read. They should not delete lines (a deleted value is listed again as new). One
-   person per line: `Jane Example | @jexample | jane@example.com => CLIENT`.
+2. **The user edits `names.txt`, the one list**: deletes the `# ` in front of each person
+   to redact, adds a role after `=>` if they want one (`Jane Example => CLIENT`, so the
+   output says `[CLIENT]` instead of `[PERSON-3]`), puts `# ` in front of any value to
+   leave in (an identifier, or a line the run's check added), adds anything missed, and
+   **saves**. Tell them plainly that what is commented out when they save will be in the
+   output you read. They should not delete lines (a deleted value is listed again as new).
+   One person per line: `Jane Example | @jexample | jane@example.com => CLIENT`.
    While the run still reports NEW values, don't read the output on the strength of an
    earlier review: ask the user to look at the NEW lines and save.
-3. **The user opens `review.html`** and fixes the lists. Possible misses are listed most
-   likely first; point them at the "Likely" group (the run prints how many):
-   - something real left in → add it to `_redact\names.txt`
-   - something harmless redacted → add it to `{{CONFIG_DIR}}/keep.txt`
-     (all matters) or `_redact/keep.txt` (this matter)
-   - a "possible miss" that's just a word → `{{CONFIG_DIR}}/common-words.txt`
-4. **Rerun** until the user is satisfied. Placeholders stay stable across reruns.
-5. **Run `check`** on the matter and relay its summary and finding ids. It also reads the
-   redacted copies back and searches their metadata; a finding in `copies\<file> [metadata]`
-   is a value left in a copy's properties. If it finds
-   something, the user reads `_redact\check.txt`. For a finding they confirm is (part of)
-   a person, or a known address, phone or other identifier, offer `adopt <id>`; for one
-   that isn't, `roles <PLACEHOLDER>=KEEP` or a keep list. Rerun and check again until it
-   finds nothing the user wants fixed. What the user has read and wants left as it is,
-   they mark: `check <folder> --ok <ids they name>`.
-6. **The user tells you it's reviewed.** Then read `<folder>\redacted\`.
+   `review.html` and `check.txt` are for looking things up (where a value appears, why
+   something was kept); every change is made in `names.txt`. Harmless words that keep
+   getting redacted can still go in `{{CONFIG_DIR}}/keep.txt` (all matters) or
+   `_redact/keep.txt` (this matter), and possible-miss noise in
+   `{{CONFIG_DIR}}/common-words.txt`.
+3. **Rerun.** Placeholders stay stable across reruns. Repeat 2 and 3 until the run's check
+   reports nothing open that the user wants fixed. For a finding still open that they
+   confirm is (part of) a person or a known identifier, offer `adopt <id>`; one they have
+   read and want left as it is, they mark: `check <folder> --ok <ids they name>`.
+4. **The user tells you it's reviewed.** Then read `<folder>\redacted\`.
    - **Roles from context, without seeing names:** if people are still `[PERSON-n]`,
      propose roles from what the redacted text shows (`PERSON-4 → OWNER: signs the
      repair order as customer`). The user checks each against `review.html`. On their OK,
@@ -221,13 +263,14 @@ Choosing a profile other than the default is the user's call. Ask; don't pick it
      fields). It may be one the user left in on purpose, so ask before changing anything.
      To redact it, use `check` + `adopt` or `roles <PLACEHOLDER>=` rather than handing
      the user instructions, and rerun. A value the scan never detected has no placeholder:
-     the user adds it to `names.txt`.
-7. **Draft** with placeholders. Save the draft in `<folder>\_drafts\` (create it if it
+     the user adds it to `names.txt`: another spelling of a listed identifier after `|` on
+     that identifier's line, a person on a line of their own, anything else as a `VALUE` line.
+5. **Draft** with placeholders. Save the draft in `<folder>\_drafts\` (create it if it
    isn't there). Only that exact folder, at the top of the matter, is skipped: a draft
    saved anywhere else inside the matter would be read as a document on the next run.
    When the folder exists, `run` prints "Drafts folder: ... (not read as input)".
-8. **Restore**: run `restore`, relay the counts and output path, and tell the user the
+6. **Restore**: run `restore`, relay the counts and output path, and tell the user the
    restored file is theirs to open. For filing: `restore --court` for drafts, `exhibit`
    for original documents.
-9. **Publish** when the user wants the reviewed output outside the matter: `publish
+7. **Publish** when the user wants the reviewed output outside the matter: `publish
    <folder> <destination>`, after the last `check`. Relay the counts and paths it prints.

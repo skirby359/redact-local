@@ -67,50 +67,50 @@ from the current folder.
 ## The workflow
 
 ```
-run → confirm the suggested names.txt → check review.html → fix the lists → rerun
-    → check → Claude reads the "redacted" folder → Claude drafts with placeholders → restore
-                                                 → publish the redacted copies elsewhere
+run → edit names.txt → save → run → ... (until the run's check finds nothing open)
+    → Claude reads the "redacted" folder → Claude drafts with placeholders → restore
+                                         → publish the redacted copies elsewhere
 ```
+
+There is one list to edit, `names.txt`, and one command to repeat, `run`.
+`review.html` and `check.txt` are there to look things up in, not to edit.
 
 1. **Run** (or ask Claude to, via the skill):
    ```
-   redact-local run "C:\path\to\matter"
+   redact-local run "C:\path	o\matter"
    ```
    It prints counts and paths, nothing else. Besides the text output it writes a redacted
    copy of each Word file, PDF and image in its own format to the private
-   `<matter>\_redact\copies\` (see [Redacted copies](#redacted-copies-in-the-original-format)). The run lists every value it found (people,
-   phones, addresses, VINs...) in `<matter>\_redact\names.txt`, commented out, and
-   redacts all of it for now (see [Opt-in: you choose what is redacted](#opt-in-you-choose-what-is-redacted)).
-   You can also write `names.txt` yourself before the first run (format below).
-2. **Choose in `names.txt`**: uncomment each line to redact, give people roles if you
-   like (`=> CLIENT`), leave the rest commented out, and save. **Lines left commented
-   out are left in the output** from the next run on.
-3. **Open `<matter>\_redact\review.html` yourself.** It lists every redacted value,
-   everything kept and why, and "possible misses".
-4. **Fix the lists**: misses go in `names.txt`; false positives go in `config\keep.txt`
-   (all matters), `config\keep.local.txt` (all matters, never committed) or
-   `<matter>\_redact\keep.txt` (this matter). Ordinary words that keep showing up as
-   possible misses go in `config\common-words.txt`.
-5. **Rerun.** Placeholders don't change between runs, so nothing you've already read goes
-   stale. The lists carry over, so the next document of the same kind should need few or
-   no fixes. That's the point: correcting is a one-time job per kind of document.
-6. **Check before anyone reads it** (see [Check before reading](#check-before-reading)):
-   ```
-   redact-local check "C:\path\to\matter"
-   ```
-   It looks for names and identifiers the run left in the output and prints finding ids
-   and counts; the text is in `<matter>\_redact\check.txt`, for you. Fix what's real
-   (`adopt` adds a finding's word to that person's names.txt line) and rerun. Mark what you
-   have read and is fine as it is: `check "C:\path\to\matter" --ok F3 F7`.
-7. **Tell Claude you've reviewed it.** Claude then reads `<matter>\redacted\`.
-8. **Claude drafts using the placeholders** (`[CLIENT]`, `[PERSON-2]`...), then you (or
+   `<matter>\_redact\copies\` (see [Redacted copies](#redacted-copies-in-the-original-format)).
+   Every value it found goes into `<matter>\_redact
+ames.txt`: **people commented out,
+   identifiers (numbers, addresses, emails, dates of birth) not**. Until you save the
+   file, all of it is redacted (see [Opt-in: you choose what is redacted](#opt-in-you-choose-what-is-redacted)).
+   Then the run **checks its own output** (see [Check before reading](#check-before-reading)):
+   anything it left in that looks like a name or an identifier (an OCR spelling of a
+   listed address, a surname beside `[PERSON-3]`, a date of birth OCR ran into its label)
+   is written into `names.txt` too, **uncommented**, and the output is written again.
+   OCR is cached in `_redact\cache\`, so the second pass, and every rerun, is quick.
+   ID-card pages (a driver's licence, a passport) are blanked whole.
+2. **Edit `names.txt` and save.** Uncomment each person to redact (a role is optional:
+   `=> CLIENT`). Put `# ` in front of any value to leave it in. Add what the run missed,
+   one per line. To blank pages whole, add a `PAGES` line (`PAGES 6-7: Loan docs`). **What
+   is commented out when you save is left in the output.**
+3. **Rerun.** Placeholders don't change between runs, so nothing you've already read goes
+   stale. Repeat 2 and 3 until the run's check reports nothing open. Possible misses
+   that need your eye are in `<matter>\_redact\check.txt` and `review.html`; to act on one,
+   edit `names.txt`. The keep lists still work for harmless words that keep getting
+   redacted: `config\keep.txt` (all matters), `config\keep.local.txt` (all matters, never
+   committed) or `<matter>\_redact\keep.txt` (this matter).
+4. **Tell Claude you've reviewed it.** Claude then reads `<matter>\redacted\`.
+5. **Claude drafts using the placeholders** (`[CLIENT]`, `[PERSON-2]`...), then you (or
    Claude) run `restore` to get the real-name version, which Claude doesn't open:
    ```
    redact-local restore "draft.md" --matter "C:\path\to\matter"
    ```
    To file an original document as an exhibit, `exhibit` makes a court copy of it with
    only GR 31(e) identifiers removed (see [Exhibits](#exhibits)).
-9. **Publish** the reviewed, checked output to a folder outside the matter (see
+6. **Publish** the reviewed, checked output to a folder outside the matter (see
    [Publish](#publish)):
    ```
    redact-local publish "C:\path\to\matter" "C:\path\to\project\work"
@@ -130,11 +130,13 @@ For a matter folder `X`:
 | `X\_redact\manifest.json`, `run.log` | bookkeeping; the log can hold file names and tracebacks | you |
 | `X\_redact\check.txt`, `check.json` | what `check` found, with the text (`adopt` reads the json) | you, and `adopt` |
 | `X\_redact\check-ok.json` | findings you marked reviewed (`check --ok`), as hashes | the tool |
+| `X\_redact\cache\` | the text each source file gave (OCR included), so a rerun doesn't read it again. Holds original text; a file that changed, or a new version of the tool, is read again | the tool |
 | `X\_redact\court\` | court copies of original documents made by `exhibit` (names stay) | you |
 | `X\_redact\restored\` | restored copies of drafts that sat in the output folder | you |
 | `X\_redact\copies\` | a redacted copy of each Word file, PDF and image in its own format. They leave the matter only through `publish` | you |
 | `X\redacted\` | one `.txt` per source file, plus `_summary.json` (counts only). Text only | Claude, after you've reviewed |
 | `X\_drafts\` | optional: drafts written with placeholders, and the restored copies made from them. A run never reads this folder as input | Claude (the drafts); you (the `- restored` and `- court copy` files) |
+| `X\_public\` | optional: documents already on the public record (filed pleadings, recorded instruments, published notices). You put them there. A run never reads this folder as input and nothing in it is redacted | you and Claude, as they are |
 
 Output file names are redacted too (`Jane_Example notice.pdf` → `[CLIENT] notice.pdf.txt`,
 and `_redact\copies\[CLIENT] notice.pdf`), including subfolder names. No picture reaches the
@@ -201,32 +203,81 @@ Lee Witness
 
 ### Opt-in: you choose what is redacted
 
-The default `client` profile is opt-in. Every run lists each value the detectors found
-that `names.txt` doesn't list yet, **commented out** and grouped by kind (government and
-account numbers first, then people, emails, phones, addresses, vehicles, other):
+The default `client` profile is opt-in for people. Every run lists each value the
+detectors found that `names.txt` doesn't list yet, grouped by kind (government and
+account numbers first, then people, emails, phones, addresses, vehicles, other).
+**People are listed commented out; identifiers are listed uncommented**, so they are
+redacted unless you keep them:
 
 ```
 # Government and account numbers:
-# 219-44-6012 =>                          # [SSN-1], 1 mention in 1 file
+219-44-6012 =>                            # [SSN-1], 1 mention in 1 file
 # People:
 # Jane Example =>                         # [PERSON-1], 7 mentions in 3 files
 # Phone numbers:
-# (206) 555-0142 =>                       # [PHONE-1], 2 mentions in 2 files
+(206) 555-0142 =>                         # [PHONE-1], 2 mentions in 2 files
 ```
 
-- **Delete the `# ` to redact** that value. A person's line is then a names.txt entry like
-  any other (role, aliases, variants). An identifier's line is matched by its
+- **Delete the `# ` to redact** a person. Their line is then a names.txt entry like any
+  other (role, aliases, variants).
+- **Put `# ` in front to leave a value in.** An identifier's line is matched by its
   `# [PHONE-1]` note, so leave the note in place.
-- **A line you leave commented out is left in the output**, once you have changed and
-  saved `names.txt`.
+- **A line commented out when you save is left in the output.**
 - **Until you save, everything listed stays redacted.** The same goes for values a later
   run adds (under a `# NEW on <date>` heading): redacted until you save the file again.
   The run prints how many are waiting. The tool tells your save from its own by a hash
-  kept in `_redact\names.state.json` (placeholders only, no values); `roles` and `adopt`
-  edit `names.txt` without counting as your save.
+  kept in `_redact
+ames.state.json` (placeholders only, no values); its own writes
+  (the run's check, `roles`, `adopt`) don't count as your save.
+- **Other spellings go on their value's line.** When the run's check finds a listed value
+  written another way (OCR, capitals, run together), it adds that spelling to the value's
+  own line, which keeps its state: an active line redacts it, a commented-out line leaves
+  it in. A new name part or identifier shape gets a new, uncommented line under a
+  `# FOUND BY CHECK` heading.
 - **Don't delete lines** you don't need: a deleted value is listed again as new.
 - A names.txt match is always redacted. `=> KEEP` still works and means the same as
   leaving the line commented out.
+- **Matters from before 0.4.0** have their identifier lines commented out, and saved that
+  way they are left in. `run --redact-identifiers` uncomments every commented-out
+  identifier line once (people's lines are not touched; a `names.txt.bak` is kept). Set
+  `identifiers_redacted = false` in `profiles.toml` to list identifiers commented out as
+  before.
+
+**Pages blanked whole.** A page that reads as an ID card (a short page with a licence,
+passport or ID-card title and at least three of its field labels) is replaced in the
+output by `[WITHHELD-PAGE-ID]`; turn that off with `withhold_id_pages = false`. To blank
+other pages, add a line to `names.txt`:
+
+```
+PAGES 6-7, 9: Loan docs        # pages 6, 7 and 9 of each file whose path contains "Loan docs"
+PAGES ALL: licence scan        # every page of those files
+```
+
+The part after the colon is matched against the file's path inside the matter, ignoring
+case. A blanked page reads `[WITHHELD-PAGE]` in the output, has no row in the key, and is
+not checked: nothing of it is left to check.
+
+**Values typed by hand.** A line you type yourself is read as a person, and a person's
+name is also matched word by word (`Example` alone). For anything else that no detector
+found, such as an employer, an account or policy number, or an amount, use a `VALUE` line. It
+redacts the text as typed, in any case and with up to three spaces or punctuation marks
+between its words, and never splits it:
+
+```
+VALUE: Fakerton Widget Works | FAKERTON WIDGET => EMPLOYER   # [EMPLOYER]
+VALUE: Credit score 712 => CREDIT-SCORE                      # only "credit score 712", not every 712
+VALUE: FK0099123                                             # [VALUE-1]
+# VALUE: Odometer 712 miles                                  # commented out: left in
+```
+
+- Several forms of one value go on one line after `|`; they share the placeholder.
+- A role after `=>` names the placeholder; without one it is `[VALUE-n]`. `=> KEEP` adds the
+  forms to this run's keep list.
+- To redact a number only where it follows its label, type the label with it. A bare number
+  is redacted everywhere it appears.
+- Leave out a `#` inside the value (`Policy 123`, not `Policy #123`): ` #` starts a comment.
+  The `#` in the text is still matched, as punctuation between the words.
+- `restore` puts back the first form.
 
 **The client is seeded from the folder name.** A new matter in a folder named by date
 and matter (`26.03.14ExampleLease`) gets an active `Example => CLIENT` line on its first
@@ -521,8 +572,9 @@ It refuses (exit 1) when what it would copy isn't what you reviewed and checked:
 - `names.txt` has changed since the last run, or lists NEW values you haven't saved;
 - the last check has a finding of possible personal data (a known value, a word next to a
   placeholder, a word of a name, an identifier shape) that is neither fixed nor marked
-  reviewed: fix it and rerun, or, once you've read it in `check.txt` and it is fine, mark
-  it with `check --ok <id>` (see [Check before reading](#check-before-reading)). names.txt
+  reviewed: edit its names.txt line and rerun (put `# ` in front to leave it in), or, for
+  a finding with no line, once you've read it in `check.txt` and it is fine, mark it with
+  `check --ok <id>` (see [Check before reading](#check-before-reading)). names.txt
   problems don't hold it up;
 - the last check couldn't read a redacted copy back;
 - the last run couldn't remove an earlier output, or blocked a network attempt;
@@ -579,7 +631,11 @@ on `strict`** even though it's public record: never run voter files through `cli
 redact-local check "C:\path\to\matter"
 ```
 
-Run it after the last rerun and before anyone, Claude included, reads the output. It reads
+Every `run` runs it on its own output when it is done (`check_after_run` in `profiles.toml`;
+`run --no-check` skips it, and a run on a single file or subfolder doesn't check), so you
+rarely need to type it. What a run's check finds goes into `names.txt` (see below), and the
+output is written again. Run `check` on its own after editing the output by hand, or to
+see the findings again without writing anything. It reads
 the output, `key.csv` and `names.txt` (the tool reads them; nothing is printed). The redacted
 copies are read back the way a run reads an original (text layer and OCR) and their
 metadata is searched too. It looks for:
@@ -593,13 +649,61 @@ metadata is searched too. It looks for:
 - **Words of a person's name on their own**, capitalized.
 - **Identifier shapes**: the run's own pattern detectors run again over the output, plus
   SSN and card numbers.
+- **Possible personal data (local AI)**, when turned on: a language model running on this
+  computer reads the output and points at what the detectors missed (see below).
 - **names.txt problems**: one role on several lines (numbered as different people), a role
   typed on a line that still starts with `#`, two lines from the same suggestion.
+
+**In a run, findings go into names.txt.** A known value written another way is added to
+that value's own line (an active line redacts it on the second pass; a commented-out line
+leaves it in). A word beside or of a person's name, and an identifier shape, gets a new
+line, uncommented, under a `# FOUND BY CHECK` heading, so it is redacted. If one of them is
+fine as it is, put `# ` in front of its line and save: it is then left in on purpose and
+not reported again. That replaces `check --ok` for anything that has a line. The run
+prints the names.txt line numbers it added to, never the values.
+
+### Local AI review (off by default)
+
+**Off unless you turn it on** (`local_ai = "auto"` in `profiles.toml`, or `REDACT_LOCAL_AI=auto`). On its first
+real matter, 15 files of scanned loan papers and email, it suggested 95 values and the user kept 6:
+the rest were businesses, account numbers the user was content to leave in, labels and noise. It
+did find garbled header addresses and phones nothing else caught, but reviewing 95 lines to keep 6
+cost more than it saved.
+
+Pattern detectors can't recognize a phone number OCR turned into letters, an address run
+together on a scanned form, or a member number with no label. A language model reading the
+page can. When [Ollama](https://ollama.com) is running on this computer, `check` (and so
+every run) sends each page of the redacted output to a model there and asks what personal
+data about private people is still in it: names, addresses and PO boxes, phones, emails,
+birth dates, ID and account numbers. Businesses, employers, vehicles, prices, incomes and
+ordinary dates are not asked for.
+
+- **Nothing leaves the machine.** The one connection is to `127.0.0.1`, by number, made
+  past the network guard by `netguard.open_loopback`; everything else stays blocked.
+- **A guess is checked against the text.** Each item the model names must be found in the
+  page it was given, or it is dropped; the console counts how many. Values already
+  redacted, left in on purpose (commented-out lines, `# VALUE:` lines), keep-list terms and
+  ordinary words are not findings.
+- **Findings go into names.txt** like check's others, uncommented: a name as a person line,
+  anything else as a `VALUE:` line (matched as written, so a garbled phone works), each noted
+  `found by local AI`. Comment out a line to leave the value in. The run says how many lines
+  came from the model.
+- **Answers are cached** in `_redact\cache\ai` by model, prompt and page text, so a rerun only
+  asks about pages whose text changed. About 2 seconds a page on a 12 GB graphics card once
+  the model is loaded (the first question loads it, about 10 seconds).
+- **Settings** in `profiles.toml`: `local_ai = "off"` (the default), `"auto"` (use it when Ollama answers, and say
+  "not run" with the reason when it doesn't), `"on"` (the same, as a WARNING);
+  `local_ai_model = "qwen3.5:9b"`; `local_ai_port = 11434`. The environment variables
+  `REDACT_LOCAL_AI` (off/on/auto) and `REDACT_LOCAL_AI_PORT` override them. Install a model
+  with `ollama pull qwen3.5:9b`.
+
+It is a second reader, not a guarantee: a model misses things too, and the findings are its
+best guess.
 
 Ordinary English words, keep-list terms and KEEP lines, form labels and citations are
 skipped. The console prints finding ids, placeholders, names.txt line numbers and counts;
 the text, file and line of each finding are in `_redact\check.txt`, for you. Exit code 5
-means something is open: a finding of the first four kinds that is neither fixed nor
+means something is open: a finding of the first five kinds that is neither fixed nor
 marked reviewed, a names.txt problem, or a copy it couldn't read back. Nothing found lowers
 the risk; it doesn't prove the output clean.
 
@@ -608,9 +712,9 @@ redact-local check "C:\path\to\matter" --ok F3 F7
 redact-local check "C:\path\to\matter" --ok neighbour
 ```
 
-marks findings from the last check **reviewed**: you have read them in `check.txt` and they
-are fine as they are (a capitalized word that isn't a name, say). Give ids, or a kind
-(`known`, `neighbour`, `word`, `shape`) to mark all of that kind. Then it checks again.
+is for findings that can't go on a names.txt line. It marks findings from the last check
+**reviewed**: you have read them in `check.txt` and they are fine as they are (a capitalized word that isn't a name, say). Give ids, or a kind
+(`known`, `neighbour`, `word`, `shape`, `ai`) to mark all of that kind. Then it checks again.
 The marks are kept in `_redact\check-ok.json` as hashes only: of the finding (kind and
 value) and of each place it was found (file and surrounding text). A marked finding stays
 reviewed across reruns until it turns up somewhere new, which reopens it. Ids are only
@@ -622,7 +726,9 @@ redact-local adopt "C:\path\to\matter" F4 F6
 ```
 
 adds a finding's word to that person's names.txt line (making a commented-out line
-active), so a miss can be fixed without anyone typing the name. It works for findings tied
+active), so a miss can be fixed without anyone typing the name. A run's check does this by
+itself for the findings it can place; `adopt` is for the rest, and for Claude, who must not
+edit names.txt. It works for findings tied
 to a person; it keeps a `names.txt.bak`. Rerun, then check again.
 
 ```
@@ -735,7 +841,8 @@ Before any heavy import it:
   `NetworkBlockedError` naming the module that tried, and records the attempt.
 
 If anything tries, the run exits with code 3 and names the module, even if the library
-caught the error. Presidio would otherwise download a missing spaCy model on the fly; the
+caught the error. The one exception is the local AI review's connection to a model on this
+computer: `netguard.open_loopback` connects to `127.0.0.1` only, by number, with no name lookup. Presidio would otherwise download a missing spaCy model on the fly; the
 tool checks for the model first and stops with an install hint instead.
 
 **Limits:** this is in-process only. It covers Python code in this process that goes
@@ -810,7 +917,7 @@ placeholder stability across files and reruns, redacted file names, OCR on a ren
 Cyrillic OCR and Cyrillic names (the OCR tests skip when the model isn't installed),
 PDF text layer and scanned-page fallback, files attached to PDFs (portfolios, paperclips,
 nesting, unreadable attachments), EML and DOCX, restore round trips (text and DOCX) and
-court copies, check / where / adopt, exhibits (text-layer PDF, scanned PDF, image), redacted
+court copies, check / where / adopt, the run's own check writing its findings into names.txt, the OCR cache, ID-card and listed pages blanked whole, exhibits (text-layer PDF, scanned PDF, image), redacted
 copies (a Word file with the name split across runs and in the header, footer, footnote,
 comment, text box, tracked changes, a picture and the properties; a PDF with a text page, a
 screenshot, a scanned page, metadata, XMP, a bookmark and a link; an image), check reading
@@ -835,6 +942,7 @@ src/redact_local/
   review.py       review.html
   restore.py      restore command (and --court)
   check.py        check command: what a run left in the output
+  autofix.py      a run's check findings written into names.txt
   exhibit.py      exhibit command: court copies of original documents
   publish.py      publish command: checked output copied out of the matter
   pipeline.py     ties a run together

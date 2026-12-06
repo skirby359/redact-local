@@ -88,10 +88,40 @@ def cmd_run(args) -> int:
     private = matter / pipeline.PRIVATE
     private.mkdir(exist_ok=True)
     log_path = private / "run.log"
+    from redact_local import autofix, check, names
+    from redact_local.config import config_dir, load_profile
+
+    profile = load_profile(args.profile, config_dir(args.config))
+    activated = 0
+    if args.redact_identifiers:
+        activated = names.activate_identifiers(private / "names.txt")
+    do_check = profile.check_after_run and not args.no_check and _single is None
+    chk = fix = None
     with _quiet(log_path):
         try:
-            result = pipeline.run(args.path, args.profile, args.config, suggest_names=args.suggest_names,
-                                  convert=args.convert, copies=not args.no_copies)
+            def once():
+                return pipeline.run(args.path, args.profile, args.config, suggest_names=args.suggest_names,
+                                    convert=args.convert, copies=not args.no_copies, use_cache=not args.no_cache)
+
+            result = once()
+            if do_check and not result.blocked:
+                # Look for what the run missed, list it in names.txt, and write the output again
+                # (OCR comes from the cache, so the second pass is quick).
+                # A fix can bring up more (a word beside a new placeholder, a page the local AI
+                # reads for the first time), so repeat while it changes something, up to 3 rounds.
+                first = result
+                chk = check.run_check(result.matter, args.config)
+                for _round in range(3):
+                    step = autofix.apply(result.matter, chk)
+                    if not step.changed:
+                        break
+                    fix = step if fix is None else autofix.merge(fix, step)
+                    result = once()
+                    chk = check.run_check(result.matter, args.config)
+                # What the first pass did to names.txt is what the user needs to hear about.
+                result.names_created = first.names_created
+                result.names_suggested = first.names_suggested
+                result.client_seeded = first.client_seeded or result.client_seeded
         except SafeError:
             raise
         except BaseException:
@@ -128,6 +158,9 @@ def cmd_run(args) -> int:
               "redacted elsewhere, written differently (any case or punctuation)")
     print(f"Kept: {k['keep_list_occurrences']} keep-list occurrence(s), {k['kept_by_rule']} by rule, "
           f"{k['protected_citations']} protected citation span(s)")
+    if s.get("withheld_pages"):
+        print(f"Pages blanked whole: {_plural(s['withheld_pages'], 'page')} in {_plural(s['withheld_page_files'], 'file')} "
+              "(scanned ID cards, and pages named on a names.txt PAGES line)")
     lv = s.get("possible_misses_by_level") or {}
     print(f"Possible misses to check: {s['possible_misses']}"
           + (f" ({lv.get('likely', 0)} likely, {lv.get('check', 0)} worth a look, {lv.get('low', 0)} probably "
@@ -139,10 +172,10 @@ def cmd_run(args) -> int:
         values = _plural(result.names_suggested, "value")
         if result.names_created:
             print(f"names.txt: none yet, so one was created at {names_txt}")
-            print(f"  It lists {values} the scan found, commented out." if result.names_suggested
+            print(f"  It lists {values} the scan found: people commented out, identifiers not (so redacted)." if result.names_suggested
                   else "  The scan found nothing to list. Add the people to remove, then rerun.")
         elif result.names_suggested:
-            print(f"names.txt: added {values} the scan found, commented out, to {names_txt}")
+            print(f"names.txt: added {values} the scan found (people commented out, identifiers not) to {names_txt}")
         print(f"Left in (commented out in names.txt): {_plural(result.left_in[0], 'occurrence')} "
               f"of {_plural(result.left_in[1], 'value')}")
         if result.pending:
@@ -220,7 +253,12 @@ def cmd_run(args) -> int:
     print("  The review sheet contains the original values. Open it yourself; Claude must not read it.")
     if result.drafts_dir:
         print(f"Drafts folder: {result.drafts_dir} (not read as input)")
-    print(f'Before anyone reads the output: redact-local check "{result.matter}"')
+    if result.public_dir:
+        print(f"Public folder: {result.public_dir} (not read as input, not redacted: public-record documents only)")
+    if activated:
+        print(f"names.txt: {_plural(activated, 'identifier line')} uncommented (now redacted), as asked.")
+    if chk is None:
+        print(f'Before anyone reads the output: redact-local check "{result.matter}"')
     if result.legacy_out:
         print(f"Older output folder (before 0.2.0), no longer updated: {result.legacy_out}")
         print("  Delete it once you no longer need it, so nobody reads stale output.")
@@ -229,7 +267,24 @@ def cmd_run(args) -> int:
         _print_blocked(result.blocked)
         return EXIT_NETWORK
     partial = f["failed"] or f["attachments_failed"] or s.get("stale_outputs_not_removed") or cp.get("failed")
-    return EXIT_PARTIAL if partial else EXIT_OK
+    check_code = EXIT_OK
+    if chk is not None:
+        print()
+        print("Check (run as part of this run):")
+        if fix is not None and fix.changed:
+            rounds = f" in {fix.rounds} rounds" if fix.rounds > 1 else ""
+            print(f"  Fixed{rounds}: {_plural(fix.spellings, 'spelling')} added to existing names.txt lines, "
+                  f"{_plural(fix.people, 'possible name part')} and {_plural(fix.identifiers, 'identifier')} added as "
+                  "new lines, uncommented (redacted). The output was written again with them.")
+            print(f"  names.txt lines: {', '.join(map(str, fix.lines[:40]))}" + (" ..." if len(fix.lines) > 40 else ""))
+            if fix.from_ai:
+                print(f"  {_plural(fix.from_ai, 'of those lines', 'of those lines')} came from the local AI review "
+                      "(a best guess: comment out any that are not personal data).")
+            print('  To leave one of them in, put "# " in front of its line, save, and rerun.')
+        check_code = _print_check(chk, after_run=True)
+    if partial:
+        return EXIT_PARTIAL
+    return check_code
 
 
 def cmd_restore(args) -> int:
@@ -317,6 +372,12 @@ def cmd_check(args) -> int:
         print("Reviewed marks cleared.")
     if args.ok:
         print(f"Marked reviewed: {_plural(result.marked, 'finding')}.")
+    return _print_check(result)
+
+
+def _print_check(result, after_run: bool = False) -> int:
+    from redact_local import check
+
     print(f"Output files checked: {result.files}"
           + (f" ({_plural(result.copies, 'redacted copy', 'redacted copies')} read back, text and metadata)"
              if result.copies else ""))
@@ -326,13 +387,25 @@ def cmd_check(args) -> int:
               "read them.")
     if result.metadata_findings:
         print(f"Findings in a copy's metadata: {result.metadata_findings} (listed below with the rest)")
+    ai = result.ai
+    if ai is not None:
+        if ai.reason:
+            print(("WARNING: " if ai.mode == "on" else "") + f"Local AI review: not run ({ai.reason})."
+                  + (f" {ai.chunks - 1} piece(s) of text read from its cache first." if ai.chunks > 1 else ""))
+        else:
+            print(f"Local AI review ({ai.model}, on this computer): {_plural(ai.chunks, 'piece')} of text read, "
+                  f"{ai.asked} asked now, the rest from its cache; {_plural(ai.items, 'item')} pointed at, "
+                  f"{ai.dropped} not found in the text and dropped"
+                  + (f"; {ai.failed} answer(s) unreadable" if ai.failed else ""))
     labels = [("known", "Known values still in the output"), ("neighbour", "Capitalized words next to a person's placeholder"),
               ("word", "Words of a person's name on their own"), ("shape", "Identifier shapes"),
-              ("names", "names.txt problems")]
+              ("ai", "Possible personal data (local AI)"), ("names", "names.txt problems")]
     for kind, label in labels:
         fs = result.of(kind)
         extra = ""
-        if kind == "shape" and fs:
+        if kind == "ai" and ai is None:
+            continue
+        if kind in {"shape", "ai"} and fs:
             cats: dict[str, int] = {}
             for f in fs:
                 cats[f.category] = cats.get(f.category, 0) + 1
@@ -354,7 +427,7 @@ def cmd_check(args) -> int:
                 continue
             who = f" [{f.placeholder}]" if f.placeholder else ""
             line = f", names.txt line {f.names_line}" if f.names_line else ""
-            cat = f" {f.category}" if f.kind == "shape" else ""
+            cat = f" {f.category}" if f.kind in {"shape", "ai"} else ""
             print(f"  {f.id:<4} {check._KIND_TEXT[f.kind]}{cat}{who}{line}: "
                   f"{_plural(len(f.hits), 'place')} in {_plural(f.files, 'file')}"
                   + (" (marked reviewed)" if f.reviewed else ""))
@@ -362,10 +435,15 @@ def cmd_check(args) -> int:
             print(f"  ... and {len(result.findings) - 60} more in the report.")
     print(f"Report: {result.report}")
     print("  It contains the original values. Open it yourself; Claude must not read it.")
-    if any(f.kind in {"known", "word", "neighbour"} and f.placeholder for f in result.findings):
-        print(f'Add a finding\'s word to that person\'s names.txt line: redact-local adopt "{result.matter}" <id> ...')
-    if result.open:
-        print(f'Read in the report and fine as it is: redact-local check "{result.matter}" --ok <id> ...')
+    if after_run:
+        if result.open:
+            print("  Open findings could not be put on a names.txt line by themselves. Read them in the report; "
+                  "to redact one, add it to names.txt (uncommented) and rerun.")
+    else:
+        if any(f.kind in {"known", "word", "neighbour"} and f.placeholder for f in result.findings):
+            print(f'Add a finding\'s word to that person\'s names.txt line: redact-local adopt "{result.matter}" <id> ...')
+        if result.open:
+            print(f'Read in the report and fine as it is: redact-local check "{result.matter}" --ok <id> ...')
     problems = result.open or result.of("names") or result.copies_unreadable
     return EXIT_FINDINGS if problems else EXIT_OK
 
@@ -532,6 +610,13 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--convert", action="store_true",
                    help="Switch a matter whose names.txt was written before opt-in: list every value found, and "
                         "keep all of it redacted until you change and save names.txt.")
+    r.add_argument("--no-check", action="store_true",
+                   help="Don't run check after the output is written (and don't list its findings in names.txt).")
+    r.add_argument("--no-cache", action="store_true",
+                   help="Read every file again (OCR included) instead of reusing the cached text.")
+    r.add_argument("--redact-identifiers", action="store_true",
+                   help="Before the run, uncomment every commented-out identifier line in names.txt (numbers, "
+                        "addresses, emails, dates of birth), so they are redacted. People's lines are not touched.")
     r.add_argument("--no-copies", action="store_true",
                    help="Write only the text output, no redacted Word/PDF/image copies (see 'copies' in profiles.toml).")
     r.set_defaults(func=cmd_run)

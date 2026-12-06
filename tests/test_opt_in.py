@@ -54,7 +54,7 @@ def test_unedited_names_txt_keeps_everything_redacted_on_a_rerun(tmp_path):
     before = names_txt.read_text(encoding="utf-8")
     result = run(m)
     assert names_txt.read_text(encoding="utf-8") == before and result.names_suggested == 0
-    assert result.left_in == (0, 0) and result.pending >= 3
+    assert result.left_in == (0, 0) and result.pending == 1        # the person; identifiers are chosen
     out = _out(m)
     assert OTHER not in out and "555-0142" not in out and SSN not in out
 
@@ -63,8 +63,9 @@ def test_after_the_user_saves_only_uncommented_lines_are_redacted(tmp_path):
     m, names_txt = _matter(tmp_path)
     run(m)
     _user_edit(names_txt, f"# {OTHER} =>", f"{OTHER} => WITNESS")
-    ssn_line = _line(names_txt, "[SSN-1]")
-    _user_edit(names_txt, ssn_line, ssn_line[2:])           # uncomment an identifier line
+    assert not _line(names_txt, "[SSN-1]").startswith("#")    # identifier lines are listed uncommented
+    phone_line = _line(names_txt, "[PHONE-1]")
+    _user_edit(names_txt, phone_line, f"# {phone_line}")     # the user comments one out to leave it in
     result = run(m)
     out = _out(m)
     assert "[WITNESS]" in out and "Fakename" not in out      # uncommented person: redacted
@@ -81,6 +82,8 @@ def test_values_found_later_stay_redacted_until_the_user_saves_again(tmp_path):
     m, names_txt = _matter(tmp_path)
     run(m)
     _user_edit(names_txt, f"# {OTHER} =>", f"{OTHER} =>")
+    phone_line = _line(names_txt, "[PHONE-1]")
+    _user_edit(names_txt, phone_line, f"# {phone_line}")
     run(m)
     (m / "second.txt").write_text(SECOND, encoding="utf-8")
     result = run(m)
@@ -110,7 +113,7 @@ def test_roles_and_adopt_do_not_count_as_the_users_save(tmp_path):
     out = _out(m)
     assert "[WITNESS]" in out
     assert "555-0142" not in out and SSN not in out          # nothing was released by the tool's edit
-    assert result.left_in == (0, 0) and result.pending >= 2
+    assert result.left_in == (0, 0)
 
 
 def test_keep_and_commented_lines_agree(tmp_path):
@@ -118,7 +121,7 @@ def test_keep_and_commented_lines_agree(tmp_path):
     run(m)
     _user_edit(names_txt, f"# {OTHER} =>", f"{OTHER} => KEEP")
     run(m)
-    assert OTHER in _out(m) and "555-0142" in _out(m)
+    assert OTHER in _out(m) and "555-0142" not in _out(m)         # an identifier stays redacted unless kept
 
 
 def test_a_matter_from_before_opt_in_stays_redacted_until_converted(tmp_path):
@@ -134,12 +137,12 @@ def test_a_matter_from_before_opt_in_stays_redacted_until_converted(tmp_path):
     assert "written before opt-in" in proc.stdout and "--convert" in proc.stdout
 
     result = run(m, convert=True)
-    assert result.opt_in and not result.legacy_names and result.left_in == (0, 0) and result.pending >= 3
+    assert result.opt_in and not result.legacy_names and result.left_in == (0, 0) and result.pending >= 1
     assert OTHER not in _out(m) and "555-0142" not in _out(m)    # converted: all pending
     assert "[PHONE-1]" in names_txt.read_text(encoding="utf-8")  # identifiers are listed now
     _user_edit(names_txt, "# (edited) People", "# People")
     assert run(m).pending == 0
-    assert OTHER in _out(m) and "555-0142" in _out(m)
+    assert OTHER in _out(m)
 
 
 def test_strict_redacts_everything_whatever_names_txt_says(tmp_path):
@@ -169,6 +172,9 @@ def test_check_does_not_report_values_left_in_on_purpose(tmp_path):
     m, names_txt = _matter(tmp_path)
     run(m)
     _user_edit(names_txt, f"# {OTHER} =>", f"# {OTHER}  =>")      # save, selecting nothing
+    for ph in ("[PHONE-1]", "[SSN-1]"):
+        line = _line(names_txt, ph)
+        _user_edit(names_txt, line, f"# {line}")
     run(m)
     out = _out(m)
     assert OTHER in out and "555-0142" in out and SSN in out

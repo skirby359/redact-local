@@ -295,6 +295,33 @@ def test_drafts_folder_is_never_input(matter):
             run(matter, target=target)
 
 
+def test_public_folder_is_never_input_and_never_redacted(matter):
+    """<matter>\\_public holds public-record documents the user put there; a run leaves them alone."""
+    (matter / "top.txt").write_text(f"About {OTHER}.", encoding="utf-8")
+    public = matter / "_public"
+    (public / "filed").mkdir(parents=True)
+    filed = public / "filed" / "complaint.txt"
+    filed.write_text(f"{CLIENT} v. {OTHER}.", encoding="utf-8")
+    result = run(matter)
+    assert result.public_dir == public
+    assert result.summary["files"]["processed"] == 1 and result.summary["files"]["skipped"] == 0
+    assert list(outputs(matter)) == ["top.txt.txt"]
+    assert filed.read_text(encoding="utf-8") == f"{CLIENT} v. {OTHER}."  # untouched
+    # a folder of the same name deeper in the matter is the client's, and is still read
+    inner = matter / "letters" / "_public"
+    inner.mkdir(parents=True)
+    (inner / "unsent.txt").write_text(f"From {CLIENT}.", encoding="utf-8")
+    assert run(matter).summary["files"]["processed"] == 2
+    for target in (public, filed):
+        with pytest.raises(SafeError):
+            run(matter, target=target)
+
+
+def test_no_public_folder_reports_none(matter):
+    (matter / "top.txt").write_text(f"About {OTHER}.", encoding="utf-8")
+    assert run(matter).public_dir is None
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="read-only files can be deleted on POSIX")
 def test_locked_stale_output_is_reported_not_fatal(matter):
     (matter / "Ophelia Nonperson memo.txt").write_text("Body.", encoding="utf-8")

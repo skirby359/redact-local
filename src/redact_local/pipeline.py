@@ -15,6 +15,10 @@ Layout, for a matter folder ``X``:
     X\_drafts\            optional: work product written with placeholders, and the
                           restored copies made from it. Never read as input, so a
                           draft is not mistaken for one of the matter's documents.
+    X\_public\            optional: documents that are already on the public record
+                          (filed pleadings, recorded instruments, published notices).
+                          The user puts them there. Never read as input and never
+                          redacted: Claude may read them as they are.
 
 Before 0.2.0 the output went to a sibling folder, ``X - redacted``. A run leaves
 that folder alone and reports it, so the user can delete it.
@@ -50,6 +54,7 @@ PRIVATE = "_redact"
 OUT_NAME = "redacted"          # <matter>\redacted\, next to <matter>\_redact\
 LEGACY_SUFFIX = " - redacted"  # before 0.2.0: <matter> - redacted\, beside the matter
 DRAFTS = "_drafts"             # <matter>\_drafts\: drafts and their restored copies, never input
+PUBLIC = "_public"             # <matter>\_public\: public-record documents, never input, never redacted
 COPIES = "copies"              # <matter>\_redact\copies\: redacted copies in the original format
 SKIP_FILES = {"desktop.ini", "thumbs.db", ".ds_store"}
 
@@ -68,6 +73,7 @@ class FileResult:
     error: str | None = None        # private: shown in review.html only
     copy: object = None             # copies.CopyResult, when a redacted copy was attempted
     left_in: int = 0                # opt-in: occurrences left in on purpose (text and file name)
+    withheld_pages: int = 0         # pages blanked whole (identity documents, names.txt PAGES lines)
 
 
 @dataclass
@@ -92,6 +98,7 @@ class RunResult:
     client_seeded: bool = False       # an active CLIENT line was added from the matter folder's name
     legacy_out: Path | None = None    # an older "<matter> - redacted" folder, left alone
     drafts_dir: Path | None = None    # <matter>\_drafts, when present: not read as input
+    public_dir: Path | None = None    # <matter>\_public, when present: not read as input, not redacted
     copies: bool = True               # redacted copies in the original format were made
 
 
@@ -156,6 +163,12 @@ def matter_paths(path: str | os.PathLike) -> tuple[Path, Path | None]:
             "That path is inside the matter's drafts folder, which is never read as input. "
             "Point at the original matter folder instead."
         )
+    public = matter / PUBLIC
+    if start == public or public in start.parents:
+        raise SafeError(
+            "That path is inside the matter's public folder, which is never read as input or redacted. "
+            "To redact a document, move it out of that folder first."
+        )
     return matter, (None if p == matter else p)
 
 
@@ -166,7 +179,11 @@ def _in_scope(source: str, scope_rel: Path | None) -> bool:
     return src == scope_rel or scope_rel in src.parents
 
 
-def _walk(root: Path, out_dir: Path, drafts_dir: Path | None = None) -> tuple[list[Path], list[Path]]:
+def _walk(root: Path, out_dir: Path, drafts_dir: Path | None = None,
+          public_dir: Path | None = None) -> tuple[list[Path], list[Path]]:
+    """Files to read under ``root``. The output folder, and the matter's own ``_drafts`` and
+    ``_public`` folders (those exact folders at the top of the matter, not a folder of the
+    same name deeper in), are left out."""
     from redact_local.extract import SUPPORTED
 
     files, skipped = [], []
@@ -174,7 +191,7 @@ def _walk(root: Path, out_dir: Path, drafts_dir: Path | None = None) -> tuple[li
         dirs[:] = sorted(
             d for d in dirs
             if d != PRIVATE and not d.endswith(LEGACY_SUFFIX) and not d.startswith(".")
-            and Path(here, d) not in (out_dir, drafts_dir)
+            and Path(here, d) not in (out_dir, drafts_dir, public_dir)
         )
         for fn in sorted(fnames):
             if fn.startswith(("~$", ".")) or fn.lower() in SKIP_FILES:
@@ -338,7 +355,7 @@ def _found_values(results: list[FileResult], ordinary: set[str] = frozenset()) -
     for fr in results:
         for a in _analyses(fr):
             for s in a.spans:
-                if s.detector.startswith("names.txt") or not s.placeholder:
+                if s.detector.startswith(("names.txt", WITHHELD)) or not s.placeholder:
                     continue
                 raw = a.text[s.start:s.end]
                 value = names.clean_suggestion(raw, ordinary) if s.category == "PERSON" else ""
@@ -454,6 +471,194 @@ def _redact_known_identifiers(results: list[FileResult], registry: Registry, nam
     return added
 
 
+
+# "[ADDRESS-3]CHENEYWA99004": OCR ran the city, state and ZIP onto the street, and the street
+# alone was redacted (a names.txt form, or a detector that stops at the street). Only a city,
+# state and ZIP run together with no spaces, right after the address or after one space or
+# comma, is taken: that shape is not an ordinary word.
+_RUNON_CITY_STATE_ZIP = re.compile(rf"[ ,]?[A-Z]{{3,25}}?{patterns._STATE2}\d{{5}}(?:-\d{{4}})?(?![\dA-Za-z])")
+
+
+def _extend_address_runons(results: list[FileResult]) -> int:
+    """Stretch each redacted address over a city, state and ZIP run onto its end. Returns how
+    many were stretched."""
+    import dataclasses
+
+    stretched = 0
+    for fr in results:
+        if fr.analysis is None:
+            continue
+        for a in _analyses(fr):
+            if not any(s.category == "ADDRESS" for s in a.spans):
+                continue
+            blocked = [(s.start, s.end) for s in a.spans] + [(q[0], q[1]) for q in a.protected]
+            blocked += [(k.start, k.end) for k in a.kept]
+            spans = []
+            for s in a.spans:
+                m = _RUNON_CITY_STATE_ZIP.match(a.text, s.end) if s.category == "ADDRESS" and s.placeholder else None
+                if m and not any(m.start() < b1 and b0 < m.end() for b0, b1 in blocked if (b0, b1) != (s.start, s.end)):
+                    s = dataclasses.replace(s, end=m.end(), value=a.text[s.start:m.end()])
+                    blocked.append((m.start(), m.end()))
+                    stretched += 1
+                spans.append(s)
+            if stretched:
+                a.misses = [x for x in a.misses if not any(x[0] < s.end and s.start < x[1] for s in spans
+                                                           if s.category == "ADDRESS")]
+            a.spans = spans
+    return stretched
+
+
+# ── Pages blanked whole ────────────────────────────────────────────────────
+#
+# A scanned driver licence or ID card is a page of identifiers: name, address, date of birth,
+# licence number, height, eye colour, often OCR-garbled past every detector. It adds nothing a
+# reader of the output needs, so the whole page becomes one placeholder. names.txt can blank
+# any other page ("PAGES 6-7: Loan docs").
+
+WITHHELD = "page:"                       # Span.detector prefix of a blanked page
+ID_PAGE_PH = "WITHHELD-PAGE-ID"          # an identity document found by its look
+LISTED_PAGE_PH = "WITHHELD-PAGE"         # a page named on a names.txt PAGES line
+_PAGE_MARK = re.compile(r"^--- page (\d+) ---[ \t]*$", re.M)
+_ID_TITLE = re.compile(r"(?i)driver'?s?[\s_]*licen[cs]e|identification[\s_]*card|\bID[\s_]*card\b|\bpassport\b")
+_ID_FIELDS = [re.compile(p, re.I) for p in (
+    r"d[o0]b", r"\bexp(?:ires|iration)?\b", r"\biss(?:ued)?\b", r"\bsex\b", r"\bhgt\b|\bheight\b",
+    r"\bwgt\b|\bweight\b", r"\beyes\b", r"\bclass\b", r"\brestrictions?\b", r"\bendorsements?\b", r"date of birth",
+)]
+_ID_PAGE_MAX = 1500                      # letters and digits: an ID card is short; a form that mentions one isn't
+
+
+def looks_like_id_card(text: str) -> bool:
+    """A short page with an identity-document title and several of its field labels."""
+    if len(re.findall(r"[^\W_]", text)) > _ID_PAGE_MAX or not _ID_TITLE.search(text):
+        return False
+    return sum(1 for rx in _ID_FIELDS if rx.search(text)) >= 3
+
+
+def _page_bodies(text: str, kind: str) -> list[tuple[int, int, int]]:
+    """(page number, start, end) of each page's text, without its "--- page N ---" line."""
+    marks = list(_PAGE_MARK.finditer(text))
+    if not marks:
+        return [(1, 0, len(text))] if kind == "image" and text.strip() else []
+    out = []
+    for i, m in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
+        start = m.end() + (1 if text[m.end():m.end() + 1] == "\n" else 0)
+        out.append((int(m.group(1)), start, end))
+    return out
+
+
+def _withhold_pages(fr: FileResult, names_file: names.NamesFile, profile) -> None:
+    """Replace whole pages with one placeholder: identity documents (profile
+    ``withhold_id_pages``) and the pages a names.txt PAGES line names."""
+    from redact_local.detect import Span
+
+    a, ex = fr.analysis, fr.extracted
+    listed: set[int] | None = set()
+    src = fr.source.replace("\\", "/").casefold()
+    for frag, pages in names_file.withhold_pages:
+        if frag in src:
+            if pages is None:
+                listed = None
+                break
+            listed |= pages
+    blanks = []
+    for no, s0, s1 in _page_bodies(a.text, ex.kind):
+        body = a.text[s0:s1]
+        if not body.strip():
+            continue
+        while s1 > s0 and a.text[s1 - 1] in "\n\r \t":
+            s1 -= 1
+        if listed is None or no in listed:
+            blanks.append((s0, s1, LISTED_PAGE_PH, "page: names.txt PAGES line"))
+        elif getattr(profile, "withhold_id_pages", True) and looks_like_id_card(body):
+            blanks.append((s0, s1, ID_PAGE_PH, "page: identity document"))
+    if not blanks:
+        return
+
+    def inside(x0: int, x1: int) -> bool:
+        return any(b0 <= x0 and x1 <= b1 for b0, b1, _p, _d in blanks)
+
+    a.spans = [s for s in a.spans if not inside(s.start, s.end)]
+    a.kept = [k for k in a.kept if not inside(k.start, k.end)]
+    a.keep_hits = [h for h in a.keep_hits if not inside(h[0], h[1])]
+    a.protected = [p for p in a.protected if not inside(p[0], p[1])]
+    a.misses = [m for m in a.misses if not inside(m[0], m[1])]
+    for b0, b1, ph, det in blanks:
+        a.spans.append(Span(b0, b1, "WITHHELD-PAGE", det, f"PAGE|{ph}", value="", placeholder=ph))
+    a.spans.sort(key=lambda s: s.start)
+    fr.withheld_pages = len(blanks)
+
+
+CACHE = "cache"   # <matter>\_redact\cache\: extracted text and OCR layout per original, by content hash
+
+
+def _extractor_fingerprint() -> str:
+    """Changes whenever the code that turns a file into text changes, or the OCR models do:
+    a cached extraction from older code is not reused."""
+    import hashlib
+
+    from redact_local import docxml, extract as ex, textnorm
+
+    h = hashlib.sha256(__version__.encode())
+    for mod in (ex, textnorm, docxml):
+        try:
+            h.update(Path(mod.__file__).read_bytes())
+        except OSError:
+            h.update(b"?")
+    cyr = ex.cyrillic_model_path()
+    h.update(str(cyr.name if cyr else "").encode())
+    return h.hexdigest()[:16]
+
+
+def _extract_cached(p: Path, cache_dir: Path, fingerprint: str, used: set[str]):
+    """``extract(p)``, reusing the last result for an unchanged file.
+
+    OCR of scanned pages is most of a run's time, and a rerun after a names.txt edit reads
+    the same originals. The cache holds what extract returns (text, OCR layout), in the
+    matter's private folder, keyed by the file's bytes and the extractor's fingerprint."""
+    import hashlib
+    import pickle
+
+    from redact_local.extract import extract
+
+    try:
+        key = hashlib.sha256(fingerprint.encode() + p.read_bytes()).hexdigest()
+    except OSError:
+        return extract(p)
+    used.add(key)
+    path = cache_dir / f"{key}.pkl"
+    if path.is_file():
+        try:
+            with path.open("rb") as fh:
+                ex = pickle.load(fh)
+            ex.notes = list(ex.notes)
+            return ex
+        except Exception:   # damaged or from another Python: read the file again
+            log.warning("cached extraction unreadable; reading the file again")
+    ex = extract(p)
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        with tmp.open("wb") as fh:
+            pickle.dump(ex, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        tmp.replace(path)
+    except Exception:
+        log.warning("could not cache an extraction (the run goes on)")
+    return ex
+
+
+def _prune_cache(cache_dir: Path, used: set[str]) -> None:
+    """After a whole-matter run: drop cached extractions of files no longer in the matter."""
+    if not cache_dir.is_dir():
+        return
+    for f in cache_dir.glob("*.pkl"):
+        if f.stem not in used:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+
+
 def _open_log(private: Path) -> tuple[Path, logging.Handler]:
     path = private / "run.log"
     handler = logging.FileHandler(path, encoding="utf-8")
@@ -467,7 +672,7 @@ def _open_log(private: Path) -> tuple[Path, logging.Handler]:
 
 def run(
     path: str | os.PathLike, profile_name: str = "client", config: str | os.PathLike | None = None,
-    suggest_names: bool = False, convert: bool = False, copies: bool = True,
+    suggest_names: bool = False, convert: bool = False, copies: bool = True, use_cache: bool = True,
 ) -> RunResult:
     """Redact a matter. People the scan finds are added to names.txt, commented out,
     while names.txt is still the blank template, or always with ``suggest_names``.
@@ -483,11 +688,13 @@ def run(
     log_path, handler = _open_log(private)
     try:
         result = _run(matter, scope, private, out_dir, log_path, profile_name, config, suggest_names, convert,
-                      copies)
+                      copies, use_cache)
         legacy = legacy_out_dir(matter)
         result.legacy_out = legacy if legacy.is_dir() else None
         drafts = matter / DRAFTS
         result.drafts_dir = drafts if drafts.is_dir() else None
+        public = matter / PUBLIC
+        result.public_dir = public if public.is_dir() else None
         return result
     finally:
         logging.getLogger("redact_local").removeHandler(handler)
@@ -495,7 +702,7 @@ def run(
 
 
 def _run(matter, scope, private, out_dir, log_path, profile_name, config, suggest_names=False, convert=False,
-         make_copies=True) -> RunResult:
+         make_copies=True, use_cache=True) -> RunResult:
     from redact_local.detect import Engine
     from redact_local.extract import extract
 
@@ -563,18 +770,20 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
             raise SafeError("Unsupported file type.")
         files, skipped = [scope], []
     else:
-        files, skipped = _walk(scope or matter, out_dir, matter / DRAFTS)
+        files, skipped = _walk(scope or matter, out_dir, matter / DRAFTS, matter / PUBLIC)
 
-    # Pass 1: extract and detect.
+    # Pass 1: extract and detect. Extraction (OCR) is cached by file content.
     results: list[FileResult] = []
+    cache_dir, fingerprint, cache_used = private / CACHE, _extractor_fingerprint(), set()
     for p in files:
         rel = p.relative_to(matter)
         fr = FileResult(source=str(rel), path=p)
         fr.name_parts = [_display(part) for part in rel.parent.parts] + [_display(rel.stem)]
         fr.name_analyses = [_analyze_name(engine, part) for part in fr.name_parts]
         try:
-            fr.extracted = extract(p)
+            fr.extracted = _extract_cached(p, cache_dir, fingerprint, cache_used) if use_cache else extract(p)
             fr.analysis = _analyze_text(engine, fr.extracted.text)
+            _withhold_pages(fr, names_file, profile)
         except SafeError as exc:
             fr.error = str(exc)
             log.warning("file failed: %s: %s", rel, exc)
@@ -583,12 +792,17 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
             log.exception("file failed: %s", rel)
         results.append(fr)
 
+    if use_cache and scope is None:
+        _prune_cache(cache_dir, cache_used)
+
     # Pass 2: placeholders, consistent across files and with earlier runs.
     all_spans = [s for fr in results for a in ([*fr.name_analyses, fr.analysis] if fr.analysis else fr.name_analyses) for s in a.spans]
     _link_people(registry, all_spans)
     for fr in results:
         for a in [*fr.name_analyses, *([fr.analysis] if fr.analysis else [])]:
             for s in a.spans:
+                if s.detector.startswith(WITHHELD):
+                    continue      # a blanked page: its placeholder is fixed and nothing goes in the key
                 s.placeholder = registry.assign(s.ident, s.category, a.text[s.start:s.end], fixed=s.fixed, primary=s.primary)
 
     # People the model found, written into names.txt commented out for the user to confirm.
@@ -609,7 +823,7 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
                 # seen it) and keep the recorded hash, so the next run sees their save.
                 names.save_state(names_path, pending, leave, sha256=stored_hash)
             else:
-                added = names.append_found(names_path, found, profile.name)
+                added = names.append_found(names_path, found, profile.name, identifiers_active=profile.identifiers_redacted)
                 suggested = len(added)
                 pending |= set(added)
                 names.save_state(names_path, pending, leave)
@@ -626,6 +840,7 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
     # Every other copy of an identifier redacted somewhere, in any file and any case. After
     # the values left in are taken out, so none of those is spread.
     known_copies = _redact_known_identifiers(results, registry, names_file, leave)
+    log.info("addresses stretched over a run-on city, state and ZIP: %d", _extend_address_runons(results))
 
     # Pass 3: write outputs. key.csv and the manifest are saved even if this
     # pass fails partway, so restore works and the next run can clean up.
@@ -883,6 +1098,9 @@ def _summary(profile, results: list[FileResult], skipped, registry: Registry, bl
         },
         "kept": {"keep_list_occurrences": keep_hits, "kept_by_rule": kept, "protected_citations": protected},
         "possible_misses": misses,
+        # Pages blanked whole: identity documents, and pages named on a names.txt PAGES line.
+        "withheld_pages": sum(fr.withheld_pages for fr in ok),
+        "withheld_page_files": sum(1 for fr in ok if fr.withheld_pages),
         # likely: next to a redacted name, or on a header, name-field or signature line;
         # check: proper nouns, places/businesses the model named, long numbers; low: the rest.
         "possible_misses_by_level": dict(miss_levels),
