@@ -19,7 +19,7 @@ Follow them exactly.
 
 1. **Never open, read, list, search, grep or print anything inside the input folder or
    its `_redact` subfolder.** That includes `names.txt`, `keep.txt`, `key.csv`,
-   `review.html`, `manifest.json`, `run.log`, `check.txt`, `check.json`, the OCR cache in
+   `review.html`, `manifest.json`, `cleared.json`, `run.log`, `check.txt`, `check.json`, the OCR cache in
    `_redact\cache\`, the court copies in `_redact\court\` and the redacted copies in
    `_redact\copies\`. Don't `ls` the input folder either:
    file names can contain names. Don't run a recursive search from any folder that
@@ -31,12 +31,32 @@ Follow them exactly.
 2. **Run the CLI and report only what it prints**: counts and paths.
 3. **Tell the user to open `review.html` themselves** and check it. Never open it.
 4. **Read `<folder>\redacted\` only after the user confirms they've reviewed it, and
-   after a check has run on the latest output** (a full `run` checks its own output; a run
-   with `--no-check` or on a single file or subfolder doesn't, so run `check` then). It holds text only. Reading
-   `_summary.json` there is fine at any time (counts only). Use the "Output
+   after a check has run on the latest output** (a `run` checks its own output, and a run on
+   a single file or subfolder does too: its check covers the whole matter; a run with
+   `--no-check` doesn't, so run `check` then). It holds text only. Reading
+   `_summary.json` and `_cleared.json` there is fine at any time (counts, and output file
+   names). Use the "Output
    folder:" path the CLI printed. Matters run before 0.2.0 have an older copy beside the
    folder, `<folder> - redacted\`. When the CLI reports one, tell the user they can delete
    it, and don't read it: it's no longer updated.
+
+   **Cleared files.** The user clears the files they have reviewed (`clear`, below), and a
+   cleared file stays cleared across reruns. `<folder>\redacted\_cleared.json` lists, under
+   `"cleared"`, the outputs that are cleared and have nothing open, as paths inside
+   `redacted\`, and gives a `"waiting"` count: files that are new, have changed, are less
+   redacted than when they were cleared, or have a finding the user hasn't dealt with.
+   - **You may open the listed outputs while other files wait**, each by its full path
+     (`<folder>\redacted\<listed path>`). The user's `clear` is their word that those are
+     reviewed; you don't need to ask again for them.
+   - **While `"waiting"` is above zero, open only the listed paths, and do not list or
+     search `redacted\`** (no `ls`, no glob, no grep there): a listing shows the waiting
+     files' names, and a search returns their text.
+   - Read `_cleared.json` again after every `run`, `check` and `clear`: the list changes.
+     `"checked": false` means no check has looked at the output since the last run, and
+     nothing is listed until one has.
+   - When `"waiting"` is zero every output is cleared, and the whole folder is open to you.
+   - **Never run `clear` to get a file onto the list.** It is the user's act (see below):
+     when they tell you the output is reviewed, that is the word `clear` is run on.
 5. **Write drafts with the placeholders** (`[CLIENT]`, `[PERSON-2]`, `[EMAIL-1]`...),
    **and save them in `<folder>\_drafts\`.** That folder is for work product: memos,
    letters, pleadings, research. A run never reads it as input. You may list it and read
@@ -84,6 +104,10 @@ The CLI runs from its own venv, with `-I` so nothing in the current folder is im
 "{{PYTHON}}" -I -m redact_local restore "<draft.md|.txt|.docx>" --matter "<folder>"
 "{{PYTHON}}" -I -m redact_local restore "<draft.md|.txt|.docx>" --matter "<folder>" --court
 "{{PYTHON}}" -I -m redact_local check "<folder>"
+"{{PYTHON}}" -I -m redact_local check "<folder>" --all
+"{{PYTHON}}" -I -m redact_local clear "<folder>"
+"{{PYTHON}}" -I -m redact_local clear "<folder>" "<original file or subfolder>" --as-is
+"{{PYTHON}}" -I -m redact_local status "<folder>"
 "{{PYTHON}}" -I -m redact_local where "<folder>" PERSON-26 CLIENT
 "{{PYTHON}}" -I -m redact_local adopt "<folder>" F4 F6
 "{{PYTHON}}" -I -m redact_local exhibit "<original .pdf|.jpg|.png|.tif>" [--matter "<folder>"]
@@ -150,6 +174,32 @@ line out instead. **Run it only with the ids or kinds the user names, after they
 those findings in `check.txt`.** Never choose them yourself, and never mark findings to get
 past `publish`. A marked finding reopens if it turns up somewhere new.
 
+`clear <folder>` marks files cleared: the user has reviewed them, and from then on `check`
+shows only what is new in them. It clears every waiting file that has no open finding;
+`clear <folder> --as-is` also clears the files that have open findings, whose findings are
+then not shown again for those files. A file or subfolder of the originals after the folder
+limits it to that (use a path the user gave you; never list the input folder to find one).
+**Run `clear` only on the user's word, like `check --ok`: after they say
+the files are reviewed, and `--as-is` only after they say they have read the open findings
+in `check.txt` and those are fine.** Never run it to shorten a list of findings, to get a
+file into `_cleared.json`, or to get past `publish`. It refuses unless `check` has run on
+the output as it is now; relay the reason. Relay its line (`Cleared: 12 files (58 cleared
+in all). Still waiting: 2 files with 3 findings that need your eye.`).
+
+A cleared file re-opens by itself when the original changes ("changed on disk"), when the
+same file is read differently ("read differently"), or when something that was redacted in
+it when it was cleared no longer is ("less redacted"). More redaction never re-opens it,
+and neither does a value the user chose to leave in (a line they commented out in
+names.txt, `=> KEEP`, a keep-list term): the run prints how many cleared files now show
+such values, and you relay that line. `check` and `run` print
+`Files: 58 cleared (not listed), 2 new, 1 reopened (1 changed on disk, 0 less redacted, 0
+read differently)`; relay it. Findings in a cleared file that were there when it was
+cleared are counted, not listed; `check <folder> --all` lists them too.
+
+`status <folder>` prints the Files line and "Needs your eye: N findings in M files" from
+what the last run and check recorded. It reads no document and loads no model, so use it
+to see where a matter stands instead of rerunning.
+
 `exhibit` makes a court copy of an original document (PDF or image) with only GR 31(e)
 identifiers removed (SSNs and account numbers to the last four, driver's licence numbers
 withheld), into `_redact\court\`. Never open it. Relay its counts and pages; if it warns
@@ -178,7 +228,19 @@ and rerun. Don't read those files until a rerun no longer shows the warning, or 
 has checked them by hand.
 
 Running on a subfolder or a single file uses the matter it belongs to (the CLI prints
-which), so `run` the matter folder itself the first time. If the matter already has a
+which), so `run` the matter folder itself the first time. Such a run is checked like any
+other, and the check looks at every output file in the matter. If it says names.txt gained
+lines but only that file or subfolder was written again, run the whole matter before
+anyone reads the other files: it is quick, because a rerun only redoes what changed.
+
+A rerun prints `Files: 96 (3 new, 1 changed, 92 unchanged: 90 kept as they were, 2
+rewritten)`: what it read and wrote again against the run before. Relay it. Kept files
+are redacted exactly as a fresh run would redact them; `--no-cache` does everything again
+and is only for when the user asks for it or a cache is suspected. In a focused review
+(the `client` profile) the run prints `Possible misses: 4,120 values on the sheet; 17 new
+and worth reading` instead of the count by level: the sheet lists open only the values not
+seen in a cleared file that are likely or long numbers. Relay that line too; the values
+themselves are in `review.html`, which you never open. If the matter already has a
 `redacted` subfolder of the user's own, the run stops with exit 1 and asks them to rename
 it.
 
@@ -219,7 +281,7 @@ Choosing a profile other than the default is the user's call. Ask; don't pick it
 1. **Run** the CLI on the matter folder. Relay the counts and the paths it prints,
    including the two opt-in lines ("Left in (commented out in names.txt)" and "NEW,
    redacted until you change and save names.txt") and the "Check (run as part of this
-   run):" section. The user doesn't need to write `names.txt` first: the run creates
+   run):" section, with its "Files: ... cleared, ... new, ... reopened" line. The user doesn't need to write `names.txt` first: the run creates
    `<folder>\_redact\names.txt` and lists what it found. Every later run adds what it finds
    new, under a NEW heading.
    If the run says "an active CLIENT line was added", it took the first word of the
@@ -245,7 +307,15 @@ Choosing a profile other than the default is the user's call. Ask; don't pick it
    reports nothing open that the user wants fixed. For a finding still open that they
    confirm is (part of) a person or a known identifier, offer `adopt <id>`; one they have
    read and want left as it is, they mark: `check <folder> --ok <ids they name>`.
-4. **The user tells you it's reviewed.** Then read `<folder>\redacted\`.
+4. **The user tells you it's reviewed.** On that word, run `clear <folder>` and say that
+   you did: it records the files they reviewed, so the next run doesn't ask about them
+   again. If they reviewed only some of it, clear only that file or subfolder. Add `--as-is`
+   only if they say the findings still open are fine as they are. Relay its line. Then read
+   `<folder>\redacted\_cleared.json` and open the outputs it lists (rule 4). If files are
+   still waiting, say how many and work from the listed ones; don't list the folder.
+   Later, when a document is added: run again. The files already cleared stay cleared and
+   are listed again once the run's check is done; only the new or reopened ones wait for
+   the user. `status <folder>` shows where things stand without a run.
    - **Roles from context, without seeing names:** if people are still `[PERSON-n]`,
      propose roles from what the redacted text shows (`PERSON-4 → OWNER: signs the
      repair order as customer`). The user checks each against `review.html`. On their OK,

@@ -1,6 +1,6 @@
 """Look for personal data a run left in the output, before anyone reads it.
 
-    redact-local check <matter> [--ok F3 F7 neighbour ...] [--clear-ok]
+    redact-local check <matter> [--ok F3 F7 neighbour ...] [--clear-ok] [--all]
 
 Reads the matter's redacted output, ``key.csv`` and ``names.txt`` and looks for the
 following. The redacted copies in ``_redact\\copies`` (Word, PDF, images) are read the way a
@@ -35,6 +35,31 @@ Reviewed marks: once the user has read a finding in check.txt and decided it is 
 place it was found (file and surrounding text). A finding stays reviewed across reruns
 until it turns up somewhere new. ``publish`` refuses while a finding of kinds 1-4 is
 neither fixed nor marked; names.txt problems don't hold up publish.
+
+Grades (profile ``review``, see profiles.toml). In "full" review every finding is open, as
+above. In "focused" review each finding gets a grade and the rule that gave it (``_Grader``):
+
+- "eye": needs the user's eye. Open: exit code 5, ``publish`` and the run's own fixes
+  (autofix.py) act on these.
+- "low": probably nothing. A capitalized word beside a placeholder that is a month, ordinary
+  or keep-list words run together, one letter off an ordinary word, the start of one, or a
+  single word in OCR'd text. One line each at the end of check.txt, with the rule. Never
+  given to a word close to a listed name, or beside a person listed by one name only.
+
+Focused review also leaves out what is not a finding at all: a contraction or possessive of
+an ordinary word ("I'm", "What's"), ordinary and calendar words joined by hyphens
+("October-November"), a known value made only of ordinary words where it isn't capitalized
+(an ordinary phrase an older run stored in the key as someone's spelling), and the second
+report of one place (a word beside a placeholder that is already a known value there).
+``check --full-review`` and ``run --full-review`` use full review whatever the profile says.
+
+Cleared files (ledger.py). Once the user has cleared a file (``redact-local clear``), a
+finding that file had when it was cleared is hidden there: counted, not listed, and never
+open. A finding with a new key in a cleared file is shown and graded as usual; so is every
+finding in a file that is new or has re-opened. A finding with places in both is listed
+with its new places only. ``--all`` lists everything, in the report and on the console;
+nothing it adds becomes open. This is the same in every profile: only ``clear`` hides
+anything, and only the user runs it.
 """
 
 from __future__ import annotations
@@ -48,7 +73,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from redact_local import build, citations, names, patterns
+from redact_local import build, citations, ledger, names, patterns
 from redact_local.config import (
     config_dir, flexible_term_regex, load_common_words, load_keep_terms, load_profile, normalize_term,
 )
@@ -67,6 +92,18 @@ _BESIDE_NAMES = {
     "dear", "hi", "hello", "hey", "mr", "mrs", "ms", "miss", "mx", "dr", "attn", "re", "fwd", "fw",
     "cc", "bcc", "from", "to", "by", "per", "thanks", "regards", "sincerely", "via", "and", "or",
 }
+# Months and weekdays, and how they are shortened.
+_CALENDAR = frozenset("""
+    january february march april may june july august september october november december
+    jan feb mar apr jun jul aug sep sept oct nov dec
+    monday tuesday wednesday thursday friday saturday sunday mon tue tues wed thu thur thurs fri sat sun
+""".split())
+# What follows the apostrophe in a contraction or a possessive: I'm, I've, What's, We'd, Don't.
+_CONTRACTION_TAILS = frozenset({"s", "m", "d", "t", "re", "ve", "ll"})
+_CONTRACTION = re.compile(r"(.+)['’]([^\W\d_]{1,2})")
+_INNER_CAPITAL = re.compile(r"[a-z][A-Z]")
+_LEADING_HUMP = re.compile(r"[A-Z][a-z]+(?=[A-Z])")
+GRADES = ("eye", "low")
 _SSN = re.compile(r"(?<![\d-])\d{3}-\d{2}-\d{4}(?![\d-])")
 _CARD = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
 _DIGIT_CATEGORIES = patterns.DIGIT_CATEGORIES
@@ -77,6 +114,7 @@ class Hit:
     file: str
     line: int
     context: str
+    seen: bool = False       # in a cleared file that had this finding when it was cleared
 
 
 @dataclass
@@ -91,10 +129,28 @@ class Finding:
     hits: list[Hit] = field(default_factory=list)
     key: str = ""            # hash of kind and value: what a reviewed mark is filed under
     reviewed: bool = False   # marked reviewed (check --ok) and found nowhere new since
+    grade: str = "eye"       # eye (needs the user's eye) | low (probably nothing): see _Grader
+    why: str = ""            # the rule that gave the grade, without values
+    typed_hits: int = 0      # places outside OCR'd text (a neighbour only in OCR text can be OCR noise)
+    seen_key: str = ""       # what a cleared file's "seen" set holds for this finding (_seen_key)
 
     @property
     def files(self) -> int:
         return len({h.file for h in self.hits})
+
+    @property
+    def seen_places(self) -> int:
+        """Places in cleared files that had this finding when they were cleared."""
+        return sum(1 for h in self.hits if h.seen)
+
+    @property
+    def hidden(self) -> bool:
+        """Every place is one the user has already cleared: counted, not listed, never open."""
+        return bool(self.hits) and all(h.seen for h in self.hits)
+
+    def places(self, everything: bool = False) -> list[Hit]:
+        """The places to list: the new ones, or with ``everything`` (check --all) all of them."""
+        return self.hits if everything else [h for h in self.hits if not h.seen]
 
     def hit_hashes(self) -> list[str]:
         return sorted({_hash(h.file.replace("\\", "/").casefold(), h.context) for h in self.hits})
@@ -114,6 +170,15 @@ class CheckResult:
     metadata_findings: int = 0   # findings in a copy's metadata
     marked: int = 0          # findings this call marked reviewed (--ok)
     ai: object = None        # localai.Status, or None when the review is off
+    review: str = "full"     # full (every finding open) | focused (graded): how this check was made
+    # Focused review: names.txt lines of people listed by one name only. A word beside their
+    # placeholder is never graded "low": it may be the half of the name nobody listed.
+    one_name_lines: list[int] = field(default_factory=list)
+    timing: dict = field(default_factory=dict)   # seconds: check, copies_read_back
+    words: object = None     # the _Words this check used, for autofix
+    # Where the matter's files stand (ledger.View.counts): cleared, new, reopened and why.
+    file_states: dict = field(default_factory=dict)
+    show_all: bool = False   # check --all: list the findings seen when their files were cleared too
 
     def of(self, kind: str) -> list[Finding]:
         return [f for f in self.findings if f.kind == kind]
@@ -124,12 +189,34 @@ class CheckResult:
 
     @property
     def open(self) -> list[Finding]:
-        """Possible personal data nobody has fixed or marked reviewed: publish waits on these."""
-        return [f for f in self.findings if f.kind in GATED and not f.reviewed]
+        """Possible personal data nobody has fixed or marked reviewed, graded "eye" (in full
+        review every finding is), with a place the user hasn't cleared: publish, exit code 5
+        and the run's own fixes wait on these."""
+        return [f for f in self.findings if f.kind in GATED and not f.reviewed and f.grade == "eye" and not f.hidden]
+
+    @property
+    def low(self) -> list[Finding]:
+        """Focused review: findings graded "probably nothing" and not marked reviewed. Listed
+        in the report, one line each; nothing waits on them."""
+        return [f for f in self.findings if f.kind in GATED and not f.reviewed and f.grade == "low" and not f.hidden]
+
+    @property
+    def seen(self) -> list[Finding]:
+        """Findings whose every place is in a cleared file that had them when it was cleared."""
+        return [f for f in self.findings if f.hidden]
 
 
 def _hash(*parts: str) -> str:
     return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:32]
+
+
+def _seen_key(kind: str, key: tuple) -> str:
+    """What a cleared file's "seen" set holds for a finding: its kind and value. A word beside
+    a placeholder is filed without the placeholder, so renaming a person (``roles``) doesn't
+    make the findings the user has already seen look new."""
+    if kind == "neighbour":
+        key = key[1:]
+    return _hash("seen", kind, *map(str, key))
 
 
 def _load_marks(private: Path) -> dict[str, set[str]]:
@@ -213,13 +300,32 @@ def key_spellings(registry: Registry) -> dict[str, list[str]]:
     return {ph: [v for v in [registry.primary.get(ph), *values] if v] for ph, values in registry.rows.items()}
 
 
-class _Words:
-    """Ordinary-word, keep-list and form-label tests, shared by every check."""
+class _Pool:
+    """Word sets looked up as one (for ``names._glue_segments``), without one word."""
 
-    def __init__(self, english: set[str], common: set[str], keep_terms: list[str]):
+    def __init__(self, *sets, without: str = ""):
+        self.sets, self.without = sets, without
+
+    def __contains__(self, word) -> bool:
+        return word != self.without and any(word in s for s in self.sets)
+
+
+class _Words:
+    """Ordinary-word, keep-list and form-label tests, shared by every check.
+
+    ``focused`` (the profile's ``review``): ``skip_word`` also skips contractions,
+    possessives and hyphen compounds of ordinary words (``compound``)."""
+
+    def __init__(self, english: set[str], common: set[str], keep_terms: list[str], focused: bool = False):
         self.english, self.common = english, common
         self.keep_norm = {normalize_term(t) for t in keep_terms}
         self.keep_res = [re.compile(flexible_term_regex(t), re.I) for t in keep_terms]
+        self.focused = focused
+        # The words of keep-list terms that are no ordinary words (the "Example" of "Example
+        # Legal"), to spot a kept name run together ("Examplelegal").
+        self.keep_words = {w.lower() for t in keep_terms for w in re.findall(r"[^\W\d_]{3,}", t)
+                           if not self.ordinary(w)}
+        self._sorted: list[str] | None = None
 
     def ordinary(self, word: str) -> bool:
         w = word.lower().strip("'’-.")
@@ -232,11 +338,109 @@ class _Words:
     def kept(self, value: str) -> bool:
         return normalize_term(value) in self.keep_norm
 
-    def skip_word(self, word: str) -> bool:
+    def plain_skip(self, word: str) -> bool:
+        """A word that is no finding in any review: ordinary, a form label, a keep-list term,
+        a greeting or title, a name particle or suffix, or one letter."""
         w = word.strip("'’-.")
         low = w.lower()
         return (len(w) < 2 or self.ordinary(w) or self.label(w) or self.kept(w)
                 or low in _BESIDE_NAMES or low in names._PARTICLES or low in names._SUFFIXES)
+
+    def skip_word(self, word: str) -> bool:
+        return self.plain_skip(word) or (self.focused and self.compound(word))
+
+    def compound(self, word: str) -> bool:
+        """A contraction or possessive of an ordinary word ("I'm", "I've", "What's", "Don't"),
+        or ordinary and calendar words joined by hyphens ("October-November", "Follow-Up")."""
+        w = word.strip("'’-.")
+
+        def plain(part: str) -> bool:
+            return self.plain_skip(part) or part.lower() in _CALENDAR
+
+        if "-" in w:
+            return all(p and plain(p) for p in w.split("-"))
+        m = _CONTRACTION.fullmatch(w)
+        if not m or m.group(2).lower() not in _CONTRACTION_TAILS:
+            return False
+        head = m.group(1)
+        if m.group(2).lower() == "t":            # "Don't", "Isn't", "Can't": the n belongs to "not"
+            return head[-1:].lower() == "n" and (plain(head) or plain(head[:-1]))
+        return plain(head)
+
+    def calendar(self, word: str) -> bool:
+        return word.lower().strip("'’-.") in _CALENDAR
+
+    def run_together(self, word: str) -> bool:
+        """Ordinary or keep-list words run into one token (``names._glue_segments``), with
+        something to show it: a capital inside ("TransFluid"), or a keep-list word among them
+        ("Examplelegal" when "Example Legal" is kept). Without either, a surname made of two
+        words ("Goldman", "Newsome") would pass for a run-together phrase; "McDonald" and
+        "VanHorn" (a name prefix before the capital) are not taken either. Words OCR ran
+        together with neither sign ("Iwould") are graded by being in OCR'd text."""
+        if not word.isalpha():
+            return False
+        low = word.lower()
+        pool = _Pool(self.english, self.common, self.keep_words, without=low)
+        if not names._glue_segments(low, pool, False):
+            return False
+        hump = _LEADING_HUMP.match(word)
+        if hump and hump.group(0).lower() in names._NAME_PREFIXES:
+            return False
+        if _INNER_CAPITAL.search(word):
+            return True
+        # A keep-list word (one that is no ordinary word) with ordinary or keep-list words
+        # around it.
+        for kw in self.keep_words:
+            i = low.find(kw) if kw != low else -1
+            while i >= 0:
+                if (names._glue_segments(low[:i], pool, False)
+                        and names._glue_segments(low[i + len(kw):], pool, False)):
+                    return True
+                i = low.find(kw, i + 1)
+        return False
+
+    def near_ordinary(self, word: str) -> bool:
+        """One edit (a letter dropped, added, wrong, or two swapped) from an ordinary word of
+        six letters or more: a misspelled word ("Transmision"), far more often than a name."""
+        from redact_local.detect import _edit_distance
+
+        low = word.lower()
+        if not (low.isascii() and low.isalpha()) or len(low) < 5:
+            return False
+        letters = "abcdefghijklmnopqrstuvwxyz"
+        near = set()
+        for i in range(len(low) + 1):
+            near.update(low[:i] + c + low[i:] for c in letters)
+            if i < len(low):
+                near.update(low[:i] + c + low[i + 1:] for c in letters)
+                near.add(low[:i] + low[i + 1:])
+            if i < len(low) - 1:
+                near.add(low[:i] + low[i + 1] + low[i] + low[i + 2:])
+        near.discard(low)
+        return any(len(c) >= 6 and self.ordinary(c) and _edit_distance(low, c, 1) <= 1 for c in near)
+
+    def cut_short(self, word: str) -> bool:
+        """Three to five letters that start a longer ordinary word ("Trans", "Approx")."""
+        low = word.lower()
+        if not low.isalpha() or not 3 <= len(low) <= 5:
+            return False
+        if self._sorted is None:
+            self._sorted = sorted({*self.english, *self.common})
+        i = bisect.bisect_right(self._sorted, low)
+        return i < len(self._sorted) and self._sorted[i].startswith(low)
+
+    def junk_name(self, value: str) -> bool:
+        """What must never be written to names.txt as a person or a person's spelling: under
+        three letters, a contraction, ordinary words only, or words run together. As a name
+        line, each of its words would be redacted wherever the documents use it."""
+        tokens = re.findall(_WORD, value)
+        if sum(c.isalpha() for c in value) < 3 or not tokens:
+            return True
+        if all(self.plain_skip(t) or self.compound(t) for t in tokens):
+            # Ordinary words only. Two or more, each with a capital, can still be a name
+            # ("Will Grant"): that one is written, as it always was.
+            return not (len(tokens) > 1 and all(t[0].isupper() for t in tokens))
+        return len(tokens) == 1 and self.run_together(tokens[0].strip("'’-"))
 
     def keep_spans(self, text: str) -> list[tuple[int, int]]:
         return [m.span() for rx in self.keep_res for m in rx.finditer(text)]
@@ -265,6 +469,15 @@ class _Doc:
             masked = " " * end + masked[end:]
         self.masked = masked
         self.starts = [0] + [m.end() for m in re.finditer("\n", self.text)]
+        self._folded: str | None = None
+
+    @property
+    def folded(self) -> str:
+        """The masked text with case folded (``patterns.fold``), made once: a value whose
+        longest word isn't in it can't be in this file, so its pattern isn't run over it."""
+        if self._folded is None:
+            self._folded = patterns.fold(self.masked)
+        return self._folded
 
     def line_of(self, pos: int) -> int:
         return bisect.bisect_right(self.starts, pos)
@@ -332,12 +545,112 @@ def _value_lines(names_path: Path, registry: Registry) -> list[tuple[int, str, b
     return out
 
 
-def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = False) -> CheckResult:
+class _Grader:
+    """Focused review: grade a finding "eye" or "low", with the rule that decided.
+
+    Only a capitalized word beside a person's placeholder is ever "low": a known value, a
+    word of a known name, an identifier shape and what the local AI points at are always
+    "eye". The tests run in this order, and the first to answer wins:
+
+    1. The person is listed by one name only: eye. The word may be the other half.
+    2. The word is close to a listed name (``detect.name_word_match``, as the run matches
+       OCR misreadings: that person's name words first, then every listed person's): eye.
+    3. A month or weekday; ordinary or keep-list words run together; one edit from an
+       ordinary word of six letters or more; three to five letters that start an ordinary
+       word; or every place it was found is OCR'd text: low.
+    4. Anything else: eye.
+    """
+
+    def __init__(self, words: _Words, one_name: set[str], own: dict[str, list[tuple[str, str]]],
+                 listed: list[tuple[str, str]]):
+        self.words, self.one_name, self.own, self.listed = words, one_name, own, listed
+
+    def close_to_a_name(self, placeholder: str, word: str) -> bool:
+        """The word, or a part of it before an apostrophe or between hyphens ("Fakertn's",
+        "Fakertn-Jones"), is close to a name word of this person or of anyone listed."""
+        from redact_local.detect import name_word_match
+
+        tokens = self.own.get(placeholder, []) + self.listed
+        if not tokens:
+            return False
+        parts = {word, *(p for p in re.split(r"['’-]", word) if len(p) >= 3)}
+        return any(name_word_match(p, tokens, self.words.ordinary, self.words.kept) is not None for p in parts)
+
+    def grade(self, f: Finding) -> tuple[str, str]:
+        if f.kind != "neighbour":
+            return "eye", {"known": "a known value", "word": "a word of a known person's name",
+                           "shape": "an identifier shape", "ai": "pointed at by the local AI"}.get(f.kind, "")
+        w = f.value.strip("'’-")
+        if f.placeholder in self.one_name:
+            return "eye", "this person is listed by one name only, so the word may be the other half"
+        if self.close_to_a_name(f.placeholder, w):
+            return "eye", "close to a listed name"
+        if self.words.calendar(w):
+            return "low", "a month or weekday"
+        if self.words.run_together(w):
+            return "low", "ordinary or keep-list words run together"
+        if self.words.near_ordinary(w):
+            return "low", "one letter off an ordinary word"
+        if self.words.cut_short(w):
+            return "low", "the start of an ordinary word"
+        if f.hits and not f.typed_hits:
+            return "low", "a single word in OCR'd text"
+        return "eye", "a capitalized word beside a person's placeholder that no rule explains"
+
+
+def _grade(f: Finding, grader: _Grader | None) -> tuple[str, str]:
+    """("eye" | "low", the rule). ``grader`` None: full review, where nothing is demoted."""
+    if f.kind not in GATED:
+        return "eye", ""
+    if grader is None:
+        return "eye", "full review: every finding is open"
+    return grader.grade(f)
+
+
+def _name_words(values) -> list[str]:
+    """The words of names worth matching a misspelling against: letters only, four or more."""
+    out = []
+    for v in values:
+        for tok in names._name_tokens(v):
+            t = tok.strip(".").lower()
+            if len(t) >= 4 and t.isalpha() and t not in out:
+                out.append(t)
+    return out
+
+
+def load_words(matter: Path, config=None, focused: bool = False) -> _Words:
+    """The word tests a check of this matter uses (its last run's profile, keep lists,
+    names.txt KEEP lines)."""
+    from redact_local import detect
+
+    private = matter / PRIVATE
+    cfg = config_dir(config)
+    profile = load_profile(_last_profile(matter / OUT_NAME), cfg)
+    names_path = private / "names.txt"
+    nf = names.parse(names_path) if names_path.is_file() else names.NamesFile()
+    return _Words(detect.english_words(detect._analyzer(profile.spacy_model), profile.spacy_model),
+                  load_common_words(cfg), load_keep_terms(profile, cfg, private) + nf.keep, focused=focused)
+
+
+def _last_profile(out_dir: Path) -> str:
+    try:
+        return json.loads((out_dir / "_summary.json").read_text(encoding="utf-8")).get("profile") or "client"
+    except (OSError, ValueError):
+        return "client"
+
+
+def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = False,
+              full_review: bool = False, show_all: bool = False) -> CheckResult:
     """``ok``: finding ids (or kinds) from the last check to mark reviewed first; ``clear_ok``:
-    drop every reviewed mark first."""
+    drop every reviewed mark first. ``full_review``: every finding open, whatever the
+    profile's ``review`` says (it can only widen: there is no way to ask for less).
+    ``show_all``: also list the findings seen when their files were cleared."""
+    import time
+
     from redact_local import detect
     from redact_local.detect import ident_for, ocr_ranges
 
+    started = time.perf_counter()
     matter, _scope = matter_paths(path)
     private, out_dir = matter / PRIVATE, matter / OUT_NAME
     if not out_dir.is_dir() or not (private / "key.csv").is_file():
@@ -346,20 +659,16 @@ def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = F
     marked = _mark(private, fingerprint(out_dir, private / COPIES), ok, marks) if ok else 0
     if ok or clear_ok:
         _save_marks(private, marks)
-    profile_name = "client"
-    try:
-        profile_name = json.loads((out_dir / "_summary.json").read_text(encoding="utf-8")).get("profile") or "client"
-    except (OSError, ValueError):
-        pass
     cfg = config_dir(config)
-    profile = load_profile(profile_name, cfg)
+    profile = load_profile(_last_profile(out_dir), cfg)
+    focused = profile.review == "focused" and not full_review
     names_path = private / "names.txt"
     nf = names.parse(names_path) if names_path.is_file() else names.NamesFile()
     words = _Words(detect.english_words(detect._analyzer(profile.spacy_model), profile.spacy_model),
-                   load_common_words(cfg), load_keep_terms(profile, cfg, private) + nf.keep)
+                   load_common_words(cfg), load_keep_terms(profile, cfg, private) + nf.keep, focused=focused)
     registry = Registry(private / "key.csv")
     docs = [_Doc(p, str(p.relative_to(out_dir))) for p in sorted(out_dir.rglob("*.txt"))]
-    copy_docs, unreadable = _copy_docs(private / COPIES)
+    copy_docs, unreadable, read_back_seconds = _copy_docs(private / COPIES, private)
     docs += copy_docs
     person_phs = {ph for ph, cat in registry.category.items()
                   if cat in {"PERSON", "NAME"} and not _CONTACT_SUFFIX.search(ph)}
@@ -390,7 +699,7 @@ def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = F
     def finding(kind: str, key: tuple, **kw) -> Finding:
         f = by_key.get((kind, *key))
         if f is None:
-            f = Finding(id="", kind=kind, key=_hash(kind, *map(str, key)), **kw)
+            f = Finding(id="", kind=kind, key=_hash(kind, *map(str, key)), seen_key=_seen_key(kind, key), **kw)
             by_key[(kind, *key)] = f
             findings.append(f)
         return f
@@ -430,8 +739,11 @@ def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = F
         if ph in left_in:
             # Left in on purpose: remember where, so its words and shape aren't findings either.
             rx = _value_regex(value, cat)
+            word = patterns.longest_word(value, cat)
             for d in docs:
-                for m in (rx.finditer(d.masked) if rx else ()):
+                if rx is None or word not in d.folded:
+                    continue
+                for m in rx.finditer(d.masked):
                     left_spans[d.rel].append(m.span())
             continue
         tokens = re.findall(r"[^\W_]+", value)
@@ -443,12 +755,24 @@ def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = F
         if rx is None:
             skipped += 1
             continue
+        # Focused review: a person's "spelling" made only of ordinary words ("said hello",
+        # which an older run stored in the key when a name ran on into the sentence) counts
+        # only where each of its words has a capital, as a one-word name does below.
+        phrase = (focused and cat in {"PERSON", "NAME"} and len(tokens) > 1
+                  and all(words.skip_word(t) for t in tokens))
+        # Most values are in few files. A file that doesn't hold the value's longest word (in
+        # any case) can't hold the value, and is skipped without running the pattern over it.
+        word = patterns.longest_word(value, cat)
         for d in docs:
+            if word not in d.folded:
+                continue
             for m in rx.finditer(d.masked):
                 if in_left(d.rel, *m.span()):
                     continue      # part of a longer value that was left in
                 if cat in {"PERSON", "NAME"} and len(tokens) == 1 and not _capitalized(m.group(0)):
                     continue      # "will" the word, not Will the person
+                if phrase and not all(t[0].isupper() for t in re.findall(r"[^\W_]+", m.group(0))):
+                    continue      # "said hello" the words
                 f = finding("known", (value.casefold(),), placeholder=ph, names_line=names_line(ph, value),
                             category=cat, value=value)
                 f.hits.append(d.hit(*m.span()))
@@ -468,7 +792,10 @@ def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = F
     for word, phs in person_words.items():
         rx = re.compile(rf"(?<![^\W_]){re.escape(word)}(?![^\W_])", re.I)
         ph = sorted(phs)[0]
+        folded = patterns.fold(word)
         for d in docs:
+            if folded not in d.folded:
+                continue
             for m in rx.finditer(d.masked):
                 if (not _capitalized(m.group(0)) or any(a <= m.start() < b for a, b in known_spans[d.rel])
                         or in_left(d.rel, *m.span())):
@@ -478,6 +805,26 @@ def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = F
                 f.hits.append(d.hit(*m.span()))
 
     # 3. Neighbours: a capitalized word right next to a person's placeholder.
+    # Focused review grades them (_Grader). What it needs: who is listed by one name only,
+    # and the name words a misspelling is matched against.
+    grader, one_name_lines = None, []
+    if focused:
+        spellings = key_spellings(registry)
+        on_line: dict[str, list[str]] = defaultdict(list)       # placeholder -> the names on its active lines
+        for no, ph, active, aliases, role in lines:
+            if ph and active and role.upper() != names.KEEP_ROLE:
+                on_line[ph] += [a for a in aliases if names._classify(a).kind == "name"]
+        one_name: set[str] = set()
+        for ph in person_phs:
+            listed_as = on_line.get(ph) or spellings.get(ph, [])
+            if listed_as and all(len(names._name_tokens(v)) <= 1 for v in listed_as):
+                one_name.add(ph)
+        one_name_lines = sorted(no for no, ph, active, _a, _r in lines if active and ph in one_name and on_line.get(ph))
+        own = {ph: [(t, ph) for t in _name_words([*on_line.get(ph, []), *spellings.get(ph, [])])] for ph in person_phs}
+        everyone = [(t, f"line {e.line_no}") for e in nf.entries
+                    for t in _name_words(a.text for a in e.aliases if a.kind == "name")]
+        grader = _Grader(words, one_name, own, everyone)
+    ocr_of: dict[str, list[tuple[int, int]]] = {}
     for d in docs:
         t = d.text
         for m in _PH.finditer(t):
@@ -493,15 +840,26 @@ def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = F
                 if not grp:
                     continue
                 w = grp.group(1).strip("'’-")
-                if not w or not w[0].isupper() or words.skip_word(w) or _PH.fullmatch(f"[{w}]"):
+                if not w or not w[0].isupper() or words.plain_skip(w) or _PH.fullmatch(f"[{w}]"):
                     continue
-                if in_left(d.rel, a, a + len(grp.group(1))):
+                b = a + len(grp.group(1))
+                if in_left(d.rel, a, b):
                     continue
+                if grader is not None:
+                    # A contraction, a possessive or a hyphen compound of ordinary words is no
+                    # finding, unless it is close to a listed name: that test always wins.
+                    if words.compound(w) and not grader.close_to_a_name(ph, w):
+                        continue
+                    if any(a < k1 and k0 < b for k0, k1 in known_spans[d.rel]):
+                        continue      # already reported here as a known value
                 f = finding("neighbour", (ph, w.casefold()), placeholder=ph, names_line=line_of_ph.get(ph, 0),
                             category="NAME", value=w)
                 if w.istitle() and not f.value.istitle():
                     f.value = w        # adopt adds the plainest form
-                f.hits.append(d.hit(a, a + len(grp.group(1))))
+                f.hits.append(d.hit(a, b))
+                if d.rel not in ocr_of:
+                    ocr_of[d.rel] = ocr_ranges(t)
+                f.typed_hits += not any(o0 <= a < o1 for o0, o1 in ocr_of[d.rel])
 
     # 4. Shapes the run's detectors find again, plus SSNs and card numbers.
     skips: dict[str, list[tuple[int, int]]] = {}
@@ -560,18 +918,39 @@ def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = F
             finding("names", (tuple(nos), "note"), placeholder=ph, names_line=nos[0],
                     note=f"lines {', '.join(map(str, nos))} both came from [{ph}]: probably one person spelled two ways")
 
+    for f in findings:
+        f.grade, f.why = _grade(f, grader)
+    # Cleared files (ledger.py): a place in a file the user cleared, which had this finding
+    # when it was cleared, is one they have already seen.
+    view = ledger.overview(private)
+    for f in findings:
+        for h in f.hits:
+            h.seen = view.seen_in(h.file, f.seen_key)
     order = {"known": 0, "neighbour": 1, "word": 2, "shape": 3, "ai": 4, "names": 5}
-    findings.sort(key=lambda f: (order[f.kind], -len(f.hits), f.placeholder, f.category))
+    # "Needs your eye" first. In full review every finding is "eye", so the order is as before.
+    # Findings with nothing new (every place seen when its file was cleared) go last, so the
+    # ids of what is listed still run from F1.
+    findings.sort(key=lambda f: (f.hidden, GRADES.index(f.grade), order[f.kind], -len(f.hits), f.placeholder,
+                                 f.category))
     for n, f in enumerate(findings, 1):
         f.id = f"F{n}"
         f.reviewed = f.kind in GATED and f.key in marks and set(f.hit_hashes()) <= marks[f.key]
     report, data = private / CHECK_TXT, private / CHECK_JSON
-    _write(report, data, matter, docs, findings, skipped, fingerprint(out_dir, private / COPIES), unreadable)
+    review = "focused" if focused else "full"
+    file_states = view.counts()
+    records = _write(report, data, matter, docs, findings, skipped, fingerprint(out_dir, private / COPIES),
+                     unreadable, review, file_states, show_all)
+    # The outputs open to read now: cleared, with nothing open in them.
+    ledger.write_public(private, out_dir, records, view)
     n_copies = sum(1 for d in copy_docs if not d.rel.endswith(METADATA_SUFFIX))
     meta = sum(1 for f in findings if any(h.file.endswith(METADATA_SUFFIX) for h in f.hits))
+    took = time.perf_counter() - started
     return CheckResult(matter, len(docs) - len(copy_docs) + n_copies, findings, skipped, report, data,
                        left_in=len(left_in), copies=n_copies, copies_unreadable=unreadable, metadata_findings=meta,
-                       marked=marked, ai=ai_status)
+                       marked=marked, ai=ai_status, review=review, one_name_lines=one_name_lines,
+                       timing={"check": round(max(0.0, took - read_back_seconds), 2),
+                               "copies_read_back": round(read_back_seconds, 2)},
+                       words=words, file_states=file_states, show_all=show_all)
 
 
 # A placeholder anywhere in a model's item: "[ADDRESS-2] FAKERTON WA" is looked for as "FAKERTON WA".
@@ -655,43 +1034,54 @@ def _ai_review(profile, private, names_path, docs, words, registry, values, left
     return reviewer.status
 
 
-METADATA_SUFFIX = " [metadata]"
+METADATA_SUFFIX = ledger.METADATA_SUFFIX     # " [metadata]"
 
 
-def _copy_docs(copies_dir: Path) -> tuple[list[_Doc], int]:
-    """The redacted copies, read back as a run reads an original, and their metadata."""
+def _copy_docs(copies_dir: Path, private: Path) -> tuple[list[_Doc], int, float]:
+    """The redacted copies, read back as a run reads an original, and their metadata. Also the
+    seconds the reading took. The run that made a copy has read it back already and cached
+    that (``pipeline.read_copy_back``), so an unchanged copy is not OCR'd again here."""
+    import time
+
     from redact_local.copies import FORMATS, metadata_text
-    from redact_local.extract import extract
+    from redact_local.pipeline import read_copy_back
     from redact_local.textnorm import normalize_text
 
-    docs, unreadable = [], 0
+    docs, unreadable, seconds = [], 0, 0.0
     if not copies_dir.is_dir():
-        return docs, unreadable
+        return docs, unreadable, seconds
     for p in sorted(copies_dir.rglob("*")):
         if not p.is_file() or p.suffix.lower() not in FORMATS:
             continue
         rel = str(Path(COPIES) / p.relative_to(copies_dir))
+        t0 = time.perf_counter()
         try:
-            docs.append(_Doc(None, rel, extract(p).text))
+            docs.append(_Doc(None, rel, read_copy_back(p, private).text))
         except Exception:
             import logging
 
             logging.getLogger("redact_local.check").exception("a redacted copy could not be read back")
             unreadable += 1
             continue
+        finally:
+            seconds += time.perf_counter() - t0
         docs.append(_Doc(None, rel + METADATA_SUFFIX, normalize_text(metadata_text(p))))
-    return docs, unreadable
+    return docs, unreadable, seconds
 
 
 def fingerprint(out_dir: Path, copies_dir: Path | None = None) -> str:
     """One hash over every file in the output folder and the copies folder (names and
     contents). ``publish`` compares it with the one ``check`` recorded, so it only publishes
-    what was checked."""
+    what was checked. The list of cleared outputs (``_cleared.json`` in the output folder) is
+    left out: check and ``clear`` write it themselves, about the output the hash describes,
+    and it is no document."""
     h = hashlib.sha256()
     for label, base in (("out", out_dir), ("copies", copies_dir)):
         if base is None or not base.is_dir():
             continue
         for p in sorted(base.rglob("*"), key=lambda q: str(q.relative_to(base)).casefold()):
+            if label == "out" and p.parent == base and p.name == ledger.PUBLIC:
+                continue
             if p.is_file():
                 h.update(f"{label}/{p.relative_to(base)}".replace("\\", "/").casefold().encode("utf-8") + b"\0")
                 h.update(hashlib.sha256(p.read_bytes()).digest())
@@ -718,8 +1108,55 @@ _KIND_TEXT = {
 }
 
 
+def _finding_lines(f: Finding, graded: bool = False, everything: bool = False) -> list[str]:
+    """A finding in full: its head line, then the value and each place it was found.
+    ``graded``: also the rule that put it under "needs your eye". Places in cleared files that
+    had the finding when they were cleared are counted, and listed only with ``everything``."""
+    lines = []
+    hits = f.places(everything)
+    seen = 0 if everything else f.seen_places
+    head = f"{f.id}  {_KIND_TEXT[f.kind]}"
+    if f.placeholder:
+        head += f"  [{f.placeholder}]"
+    if f.names_line:
+        head += f"  (on names.txt line {f.names_line})"
+    if f.category and f.kind in {"shape", "ai"}:
+        head += f"  {f.category}"
+    if f.reviewed:
+        head += "  (marked reviewed)"
+    lines.append(head)
+    if f.note:
+        lines.append(f"    {f.note}")
+    if graded and f.why:
+        lines.append(f"    why it is here: {f.why}")
+    if f.value:
+        lines.append(f"    value: {f.value!r}  ({len(hits)} place(s) in {len({h.file for h in hits})} file(s))")
+    for h in hits[:8]:
+        lines.append(f"    found in {h.file}, line {h.line} of that file: ...{h.context}..."
+                     + ("  (seen when that file was cleared)" if h.seen else ""))
+    if len(hits) > 8:
+        lines.append(f"    ... and {len(hits) - 8} more")
+    if seen:
+        lines.append(f"    plus {seen} place(s) in cleared files, seen when they were cleared ('check --all' lists them)")
+    lines.append("")
+    return lines
+
+
+def _low_line(f: Finding, everything: bool = False) -> str:
+    """A "probably nothing" finding on one line: the word, whose placeholder it is beside,
+    the rule, and the first place."""
+    hits = f.places(everything)
+    where = f"; first in {hits[0].file}, line {hits[0].line} of that file" if hits else ""
+    return (f"{f.id}  {f.value!r} beside [{f.placeholder}]: {f.why}. {len(hits)} place(s) in "
+            f"{len({h.file for h in hits})} file(s){where}" + ("  (marked reviewed)" if f.reviewed else ""))
+
+
 def _write(report: Path, data: Path, matter: Path, docs, findings: list[Finding], skipped: int,
-           output_fingerprint: str = "", copies_unreadable: int = 0) -> None:
+           output_fingerprint: str = "", copies_unreadable: int = 0, review: str = "full",
+           file_states: dict | None = None, show_all: bool = False) -> list[dict]:
+    """Write check.txt and check.json. Returns check.json's finding records."""
+    hidden = [f for f in findings if f.hidden]
+    shown = [f for f in findings if not f.hidden]
     lines = [
         f"redact-local {build()} check, {datetime.now():%Y-%m-%d %H:%M}",
         f"Matter: {matter}",
@@ -738,34 +1175,65 @@ def _write(report: Path, data: Path, matter: Path, docs, findings: list[Finding]
         "was found: the output file and the line number in that file (not a names.txt line).",
         "",
     ]
-    for f in findings:
-        head = f"{f.id}  {_KIND_TEXT[f.kind]}"
-        if f.placeholder:
-            head += f"  [{f.placeholder}]"
-        if f.names_line:
-            head += f"  (on names.txt line {f.names_line})"
-        if f.category and f.kind in {"shape", "ai"}:
-            head += f"  {f.category}"
-        if f.reviewed:
-            head += "  (marked reviewed)"
-        lines.append(head)
-        if f.note:
-            lines.append(f"    {f.note}")
-        if f.value:
-            lines.append(f"    value: {f.value!r}  ({len(f.hits)} place(s) in {f.files} file(s))")
-        for h in f.hits[:8]:
-            lines.append(f"    found in {h.file}, line {h.line} of that file: ...{h.context}...")
-        if len(f.hits) > 8:
-            lines.append(f"    ... and {len(f.hits) - 8} more")
+    if file_states:
+        lines += [ledger.files_line(file_states), *ledger.notes(file_states)]
+        if file_states["cleared"] or hidden:
+            lines += [
+                f"Findings you saw when you cleared their files: {len(hidden)}. "
+                + ("They are at the end, marked; nothing waits on them." if show_all else
+                   "Not listed, and nothing waits on them ('check --all' lists them)."),
+                "In a cleared file only a finding it didn't have when you cleared it is listed.",
+            ]
         lines.append("")
+    if review == "focused":
+        eye = [f for f in shown if f.grade == "eye"]
+        low = [f for f in shown if f.grade != "eye"]
+        lines += [
+            "Review: focused (the profile's 'review' setting). Each finding is graded. Read NEEDS YOUR EYE.",
+            "PROBABLY NOTHING, at the end, has one line a finding with the rule that put it there: publish",
+            "does not wait on those and the run does not write them into names.txt. If one of them is a",
+            "real name, add it to names.txt (or adopt it). 'check --full-review' lists every finding in full.",
+            "",
+            f"NEEDS YOUR EYE ({len(eye)})",
+            "",
+        ]
+        for f in eye:
+            lines += _finding_lines(f, graded=True, everything=show_all)
+        lines += [f"PROBABLY NOTHING ({len(low)})", ""]
+        lines += [_low_line(f, show_all) for f in low]
+    else:
+        for f in shown:
+            lines += _finding_lines(f, everything=show_all)
+    if show_all and hidden:
+        lines += ["", f"SEEN WHEN THEIR FILES WERE CLEARED ({len(hidden)})", ""]
+        for f in hidden:
+            lines += _finding_lines(f, graded=review == "focused", everything=True)
     report.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    records = []
+    for f in findings:
+        files: dict[str, int] = {}
+        for h in f.hits:
+            files[h.file] = files.get(h.file, 0) + 1
+        records.append({
+            "id": f.id, "kind": f.kind, "placeholder": f.placeholder, "names_line": f.names_line,
+            "category": f.category, "value": f.value, "places": len(f.hits), "reviewed": f.reviewed,
+            "grade": f.grade, "why": f.why,
+            # open: publish and exit code 5 wait on it. seen_places: its places in cleared files
+            # that had it when they were cleared (when that is all of them, it is not listed).
+            "open": f.kind in GATED and not f.reviewed and f.grade == "eye" and not f.hidden,
+            "seen_places": f.seen_places,
+            # For 'clear' and 'status': the key a cleared file's "seen" set holds for it, and how
+            # many places it has in each file.
+            "seen_key": f.seen_key, "files": files,
+            "mark_key": f.key, "mark_hits": f.hit_hashes()})
     data.write_text(json.dumps({
         "build": build(), "matter": str(matter), "at": datetime.now().isoformat(timespec="seconds"),
         "fingerprint": output_fingerprint, "copies_unreadable": copies_unreadable,
-        "findings": [{"id": f.id, "kind": f.kind, "placeholder": f.placeholder, "names_line": f.names_line,
-                      "category": f.category, "value": f.value, "places": len(f.hits), "reviewed": f.reviewed,
-                      "mark_key": f.key, "mark_hits": f.hit_hashes()} for f in findings],
+        # "focused": publish waits only on open findings graded "eye". "full": on every open one.
+        "review": review,
+        "findings": records,
     }, indent=1), encoding="utf-8")
+    return records
 
 
 def load_findings(private: Path) -> dict[str, dict]:

@@ -66,6 +66,21 @@ FORMATS = {".docx": "docx", ".pdf": "pdf", **{e: "image" for e in IMAGE_COPY_EXT
 _DIGIT_CATEGORIES = {"PHONE", "SSN", "CARD"}
 _PLACEHOLDER = re.compile(r"\[[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*\]")
 
+# A run keeps the copy the last run made of a file when it would make it from the same things
+# (``pipeline._copy_basis``: the file, the decisions, the settings and this number), instead
+# of making it and reading it back again.
+#
+# BUMP IT ON PURPOSE, in the same commit, whenever a change here (or in docxml.py or
+# textnorm.py) makes ``make_copy`` produce another copy, or another verdict (written,
+# withheld, not made), from the same file and the same decisions: what is replaced or boxed,
+# what is scrubbed, when a page is trusted. Every matter then makes its copies again, once.
+# Left alone after such a change, a matter keeps the copies the older code made until their
+# files or decisions change (or ``run --no-cache``). Nothing checks that this number was
+# raised. ``check`` still searches every copy's text, kept or not.
+#
+# 1: the copies 0.4.0 makes.
+COPY_SCHEMA = 1
+
 
 class NotMade(Exception):
     """The copy can't be made safely for this file. The message is fixed wording (no document text)."""
@@ -756,10 +771,14 @@ def _image_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyRes
 # ── Entry point ────────────────────────────────────────────────────────────
 
 def make_copy(src: Path, dst: Path, extracted, analysis, ordinary: set[str] = frozenset(),
-              trust: Trust | None = None) -> CopyResult:
+              trust: Trust | None = None, read_back=None) -> CopyResult:
     """Write a redacted copy of ``src`` to ``dst``, read it back, and withhold it if a
-    redacted value can still be found in it."""
-    from redact_local.extract import extract
+    redacted value can still be found in it.
+
+    ``read_back``: what reads the copy back (a path in, what ``extract`` returns out). A run
+    passes one that caches the reading, so ``check`` doesn't OCR the same copy again."""
+    if read_back is None:
+        from redact_local.extract import extract as read_back
 
     kind = FORMATS.get(src.suffix.lower())
     result = CopyResult(path=dst)
@@ -784,7 +803,7 @@ def make_copy(src: Path, dst: Path, extracted, analysis, ordinary: set[str] = fr
         _remove(dst)
         return CopyResult(None, "failed", "The copy could not be made (details in run.log).")
     try:
-        back = extract(dst)
+        back = read_back(dst)
     except Exception:
         log.exception("a redacted copy could not be read back")
         _remove(dst)

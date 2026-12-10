@@ -14,8 +14,17 @@ Called by ``run`` (profile ``check_after_run``) after the output is written:
   into words, so a garbled phone or address works and a business the model took for a person
   doesn't redact its words everywhere), uncommented and noted "found by local AI".
 
-Findings marked reviewed (``check --ok``) are left alone. Values are written to names.txt,
-key.csv and check.txt only: never printed.
+Findings marked reviewed (``check --ok``) are left alone. So are findings a focused review
+graded "probably nothing" (check.py), and findings whose every place is in a file the user
+cleared and was there when they cleared it (ledger.py): only open "needs your eye" findings
+are acted on.
+
+Never written as a person line or a person's spelling, in any review: a value under three
+letters, a contraction, ordinary words only, or words run together (``check._Words.junk_name``).
+A name line redacts each of its words wherever the documents use them, so "said hello" or
+"Iwould" as a person would take ordinary words out of every file. Such a finding stays open.
+
+Values are written to names.txt, key.csv and check.txt only: never printed.
 """
 
 from __future__ import annotations
@@ -78,12 +87,27 @@ def apply(matter: Path, result) -> FixResult:
     new: list[names.Suggestion] = []
     value_lines: list[str] = []
     seen: set[str] = set()
+    words = getattr(result, "words", None)
+
+    def junk(value: str) -> bool:
+        """Not to be written as a person or a person's spelling (see the module docstring)."""
+        nonlocal words
+        if words is None:
+            words = check.load_words(matter)
+        return words.junk_name(value)
+
+    # result.open: not marked reviewed, not seen when its files were cleared and, in a focused
+    # review, graded "needs your eye".
     for f in result.open:
         value = _clean(f.value)
         if not value or value.casefold() in seen:
             fix.left_open += 1
             continue
         seen.add(value.casefold())
+        person = f.kind in {"word", "neighbour"} or (f.kind == "known" and f.category in {"PERSON", "NAME"})
+        if person and junk(value):
+            fix.left_open += 1
+            continue
         if f.kind == "known" and f.placeholder:
             idxs, _extra = index.lines_for(f.placeholder)
             if idxs:

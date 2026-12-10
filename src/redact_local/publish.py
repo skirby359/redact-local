@@ -16,7 +16,10 @@ It refuses when what would be copied isn't what the user reviewed and checked:
   output folder; any rerun since changes it);
 - names.txt has changed since the last run, or lists NEW values the user hasn't saved;
 - the last check found possible personal data that is neither fixed nor marked reviewed
-  (``check --ok``), or couldn't read a redacted copy back;
+  (``check --ok``), or couldn't read a redacted copy back. In focused review (the profile's
+  ``review`` setting) findings graded "probably nothing" don't count; they are counted in
+  redact-local.json. Nor does a finding whose every place is in a file the user cleared
+  (``clear``) and was there when they cleared it: check records each finding as open or not;
 - the last run couldn't remove an earlier output, or a network attempt was blocked;
 - the destination is inside the matter (the next run would read the copies as input).
 
@@ -56,6 +59,8 @@ class PublishResult:
     partly_redacted: int = 0      # published files that hold values left in on purpose
     values_left_in: int = 0       # distinct values names.txt leaves in (opt-in), matter-wide
     findings_reviewed: int = 0    # check findings published as they are, marked reviewed by the user
+    findings_low: int = 0         # focused review: findings graded "probably nothing", not waited on
+    findings_seen: int = 0        # findings in cleared files, seen when the user cleared them, not waited on
     failed_sources: int = 0       # source files the run couldn't read: nothing to publish for them
 
 
@@ -115,7 +120,14 @@ def publish(matter_arg, dest_arg) -> PublishResult:
         raise SafeError("The last check couldn't read a redacted copy back, so it wasn't checked. Rerun, check, "
                         "then publish.")
     gated = [f for f in checked.get("findings", []) if f.get("kind") in check.GATED]
-    open_findings = [f for f in gated if not f.get("reviewed")]
+    # Focused review (the profile's 'review'): only findings graded "eye" hold publish up.
+    # A check made in full review, or by a version before grades, has none graded "low".
+    low = [f for f in gated if not f.get("reviewed") and checked.get("review") == "focused" and f.get("grade") == "low"]
+    # Publish waits on the findings check recorded as open. A finding whose every place is in
+    # a file the user cleared, and was there when they cleared it, is not open (ledger.py).
+    # A check.json from before that field: every finding not reviewed and not graded low.
+    open_findings = [f for f in gated if (f["open"] if "open" in f else not f.get("reviewed") and f not in low)]
+    seen = [f for f in gated if "open" in f and not f["open"] and not f.get("reviewed") and f not in low]
     if open_findings:
         ids = " ".join(f.get("id", "?") for f in open_findings[:12]) + (" ..." if len(open_findings) > 12 else "")
         raise SafeError(f"The last check has {len(open_findings)} finding(s) that are neither fixed nor marked "
@@ -142,8 +154,8 @@ def publish(matter_arg, dest_arg) -> PublishResult:
     earlier = record.get("files") if isinstance(record.get("files"), dict) else {}
     ours = {k.casefold() for k in earlier}
 
-    result = PublishResult(dest, sidecar, findings_reviewed=len(gated),
-                           failed_sources=int(summary.get("files", {}).get("failed", 0)),
+    result = PublishResult(dest, sidecar, findings_reviewed=len(gated) - len(low) - len(seen), findings_low=len(low),
+                           findings_seen=len(seen), failed_sources=int(summary.get("files", {}).get("failed", 0)),
                            values_left_in=len(state.left_in) if state is not None else 0)
     left_in: dict = manifest.get("left_in", {})
     outputs: dict = manifest.get("outputs", {})
@@ -196,6 +208,11 @@ def publish(matter_arg, dest_arg) -> PublishResult:
             "run_build": summary.get("build"), "run_at": summary.get("run_at"),
             "check_build": checked.get("build"), "checked_at": checked.get("at"),
             "files": result.published, "check_findings_marked_reviewed": result.findings_reviewed,
+            # Focused review: findings check graded "probably nothing", published without a mark.
+            "check_review": checked.get("review") or "full",
+            "check_findings_probably_nothing": result.findings_low,
+            # Findings in files the user cleared ('clear'), there when they cleared them.
+            "check_findings_seen_when_cleared": result.findings_seen,
             # Opt-in: values names.txt leaves in on purpose (its lines are commented out), and
             # how many published files hold some. Those files are named "(partly redacted)".
             "values_left_in": result.values_left_in, "partly_redacted_files": result.partly_redacted,

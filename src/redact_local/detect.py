@@ -25,9 +25,13 @@ from redact_local import netguard
 
 netguard.install()
 
+import bisect  # noqa: E402
+import hashlib  # noqa: E402
+import json  # noqa: E402
 import logging  # noqa: E402
 import re  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
+from pathlib import Path  # noqa: E402
 
 from redact_local import citations, names, patterns  # noqa: E402
 from redact_local.config import (  # noqa: E402
@@ -37,6 +41,27 @@ from redact_local.errors import SafeError  # noqa: E402
 
 for _name in ("presidio-analyzer", "presidio-anonymizer", "spacy", "decision_process"):
     logging.getLogger(_name).setLevel(logging.ERROR)
+
+log = logging.getLogger("redact_local.detect")   # the pipeline sends this to the private run.log
+
+# What the model pass yields for a text (``Engine._model_pass``): the spaCy/Presidio
+# detections, the names in capitals the model finds once they are recased, and the tokens
+# "possible misses" are built from. A run keeps it per text in ``_redact\cache\model\``
+# (``Engine._model``), keyed by this number, the text, the model and library versions, the
+# score threshold, the keep list and the common-words list. names.txt is NOT in the key and
+# nothing in the model pass may read it: a new name must reach every file on the next run,
+# and it does, because everything that reads names.txt runs on every text, every time.
+#
+# BUMP IT ON PURPOSE, in the same commit, whenever a change makes the model pass yield
+# something else for the same text and settings: ``_model_pass``, ``_capitals_names``,
+# ``_chunks``, ``_analyzer`` (the recognizers, the label mapping), ``english_words``,
+# ``PRESIDIO_ENTITIES``, or what ``_ordinary`` and ``on_keep_list`` answer for the same
+# lists. A stale entry could hide a detection the new code would make. Every matter then
+# runs the model over its files again, once. tests/test_reuse.py pins the source of those
+# functions to this number, so a change to one of them fails a test until this is looked at.
+#
+# 1: the model pass as first split out of ``Engine.analyze``.
+DETECT_SCHEMA = 1
 
 PRESIDIO_ENTITIES = {
     "PERSON": "PERSON",
@@ -134,8 +159,7 @@ def _word_name_position(text: str, a: int, b: int) -> bool | None:
     line_end = len(text) if line_end < 0 else line_end
     before, after = text[line_start:a], text[b:line_end]
     if _LINE_START.match(before) and not after.strip(" \t.,!"):
-        prev = next((ln for ln in reversed(text[:line_start].split("\n")) if ln.strip(" \t>")), "")
-        return True if _CLOSING.match(prev) else None
+        return True if _CLOSING.match(_line_above(text, line_start)) else None
     if _NOT_NAME_AFTER.match(after):
         return False
     prev_word = re.search(r"([^\W\d_]+)[^\w\n]*$", before)
@@ -299,6 +323,54 @@ def _edit_distance(a: str, b: str, limit: int) -> int:
             return limit + 1
         prev2, prev = prev, cur
     return prev[-1]
+
+
+# Span.detector of a listed name found misspelled: by OCR (anywhere in OCR'd text), or right
+# beside a match of a listed name (any text).
+OCR_MISSPELLING = "names.txt (OCR misspelling)"
+BESIDE_MISSPELLING = "names.txt (misspelling beside a name)"
+MISSPELLINGS = (OCR_MISSPELLING, BESIDE_MISSPELLING)
+# The word before or after a name: on the same line, up to three separator characters away.
+_WORD_BEFORE = re.compile(r"([^\W\d_]+)[ \t,\"(]{0,3}$")
+_WORD_AFTER = re.compile(r"[ \t,\"'’(]{0,3}([^\W\d_]+)")
+
+
+def name_word_match(w: str, tokens, ordinary, on_keep_list, glued: bool = False,
+                    whole_word_only: bool = False, exact: bool = False):
+    """What ``w`` is a misspelling of: the second item of the first ``(name word, owner)``
+    pair in ``tokens`` it matches, or None. Name words are lower case, four letters or more.
+
+    - A word that isn't an ordinary word: one edit from a name word (two for 7+
+      letters; 5 letters or fewer must keep the first letter), or starting with one
+      when the OCR ran it into more letters ("Grntstilowed"; not with ``whole_word_only``).
+    - An ordinary word ("grant", "bill", "will") only when it is exactly the name and
+      the OCR shows it: run into the next word ("grantPed", ``glued``) or oddly
+      capitalized ("GrAnt"). A plain "bill" on an invoice stays.
+    - ``exact``: only the name word itself counts, no edits.
+
+    ``ordinary(word)`` and ``on_keep_list(word)`` are the caller's word tests. A keep-list
+    term never matches."""
+    low = w.lower()
+    if len(low) < 3 or on_keep_list(w):
+        return None
+    plain = ordinary(low)
+    odd_case = not (w.islower() or w.isupper() or w.istitle())
+    for tok, owner in tokens:
+        if low == tok:
+            if not plain or glued or odd_case:
+                return owner
+            continue
+        if exact or plain or (len(tok) <= 5 and low[0] != tok[0]):
+            continue
+        limit = 2 if len(tok) >= 7 else 1
+        if _edit_distance(low, tok, limit) <= limit:
+            return owner
+        if not whole_word_only and len(low) > len(tok) + 1 and low[0] == tok[0]:
+            if any(_edit_distance(low[:n], tok, 1) <= 1 for n in (len(tok) - 1, len(tok), len(tok) + 1)):
+                return owner
+    return None
+
+
 _WSBA = r"WSBA\s*(?:No\.?|#|Number)?\s*:?\s*\d{3,6}\b"
 _WSBA_AFTER = re.compile(rf"[ \t]*,?[ \t]*(?:\(\s*)?{_WSBA}")
 _WSBA_NEXT_LINE = re.compile(rf"[^\n]{{0,40}}\n[ \t]*{_WSBA}")
@@ -337,6 +409,22 @@ class Analysis:
     keep_hits: list[tuple[int, int, str]] = field(default_factory=list)
     protected: list[tuple[int, int, str]] = field(default_factory=list)
     misses: list[tuple[int, int, str, str, str]] = field(default_factory=list)   # a, b, text, why, level
+
+
+@dataclass
+class ModelChunk:
+    """What the model found in one chunk of a text (``_chunks``). Offsets and labels only:
+    no word of the text."""
+    offset: int
+    # Presidio's results, in the order it gave them: (entity type, start, end, recognizer),
+    # positions inside the chunk, untrimmed.
+    found: list[tuple[str, int, int, str]] = field(default_factory=list)
+    capitals: list[tuple[int, int]] = field(default_factory=list)      # ``_capitals_names``, inside the chunk
+    # The tokens a possible miss can be made of: (index in the chunk's tokens, start, length,
+    # tagged a proper noun). Left out: every token that could never be one whatever names.txt
+    # says (lower case, one character, no letter, a URL, an email, an English word the model
+    # didn't tag a proper noun). Two entries with consecutive indexes stood side by side.
+    tokens: list[tuple[int, int, int, bool]] = field(default_factory=list)
 
 
 # ── Identity keys: two mentions with the same key share a placeholder ──────
@@ -470,12 +558,21 @@ def _chunks(text: str) -> list[tuple[int, str]]:
 class Engine:
     """One engine per run: profile, keep list, names.txt and the loaded model."""
 
-    def __init__(self, profile: Profile, keep_terms: list[str], common_words: set[str], names_file: names.NamesFile):
+    def __init__(self, profile: Profile, keep_terms: list[str], common_words: set[str], names_file: names.NamesFile,
+                 model_cache: Path | None = None, focused: bool | None = None):
+        """``model_cache``: the folder the model pass of each text is kept in and reused from
+        (``_model``); None to run the model every time. ``focused``: grade possible misses
+        the focused way (``_miss_level``); by default as the profile's ``review`` says."""
         self.profile = profile
         self.analyzer = _analyzer(profile.spacy_model)
         self.english = english_words(self.analyzer, profile.spacy_model)
         self.common = common_words
         self.keep_terms = keep_terms
+        self.focused = (getattr(profile, "review", "full") == "focused") if focused is None else focused
+        self.model_cache = model_cache
+        self.model_used: set[str] = set()     # cache keys of the texts this engine analyzed
+        self.model_runs = self.model_reused = 0
+        self._model_id: str | None = None
         # Exact-term lookups. All-caps terms compare case-sensitively ("US" is not "us").
         self._keep_ci = {normalize_term(t) for t in keep_terms if not term_is_case_sensitive(t)}
         self._keep_cs = {" ".join(t.replace(".", "").split()) for t in keep_terms if term_is_case_sensitive(t)}
@@ -518,10 +615,103 @@ class Engine:
         """True if ``value`` is exactly a keep-list term (ignoring case unless the term is all caps)."""
         return normalize_term(value) in self._keep_ci or " ".join(value.replace(".", "").split()) in self._keep_cs
 
+    # ── the model pass: the slow part, kept per text ──
+
+    def _model_settings(self) -> str:
+        """Everything but the text that decides what the model pass yields, as one hash:
+        ``DETECT_SCHEMA``, the model and the libraries that run it, the score threshold, the
+        keep list (Presidio's allow list, and ``_capitals_names``) and the common-words list
+        (``_capitals_names``). names.txt is not in it, except that its "=> KEEP" lines are on
+        the keep list the pipeline hands over."""
+        if self._model_id is None:
+            import importlib.metadata
+
+            def version(package: str) -> str:
+                try:
+                    return importlib.metadata.version(package)
+                except importlib.metadata.PackageNotFoundError:
+                    return "none"
+
+            # The libraries a recognizer's answer comes from: Presidio and spaCy, and the two
+            # Presidio leans on for phone numbers and email domains.
+            libraries = [f"{p} {version(p)}" for p in ("presidio-analyzer", "spacy", "phonenumbers", "tldextract")]
+            meta = self.analyzer.nlp_engine.nlp["en"].meta
+            self._model_id = hashlib.sha256(json.dumps([
+                "detect schema", DETECT_SCHEMA, self.profile.spacy_model, str(meta.get("version", "")),
+                libraries, repr(float(self.profile.score_threshold)),
+                list(self.keep_terms), sorted(self.common),
+            ], ensure_ascii=False).encode("utf-8", "surrogatepass")).hexdigest()
+        return self._model_id
+
+    def _model_pass(self, text: str) -> list[ModelChunk]:
+        """Run the model over ``text``. Nothing here reads names.txt, or anything of the
+        profile but its model and score threshold (see ``DETECT_SCHEMA``)."""
+        self.model_runs += 1
+        out = []
+        for offset, chunk in _chunks(text):
+            artifacts = self.analyzer.nlp_engine.process_text(chunk, "en")
+            found = self.analyzer.analyze(
+                chunk, language="en", entities=list(PRESIDIO_ENTITIES),
+                score_threshold=self.profile.score_threshold, allow_list=self.allow_list,
+                allow_list_match="regex", nlp_artifacts=artifacts,
+            )
+            mc = ModelChunk(offset)
+            for r in found:
+                name = (r.recognition_metadata or {}).get("recognizer_name", "Presidio")
+                mc.found.append((r.entity_type, int(r.start), int(r.end), str(name)))
+            mc.capitals = [(int(a), int(b)) for a, b in self._capitals_names(chunk)]
+            for i, tok in enumerate(artifacts.tokens):
+                word = tok.text
+                if (len(word) < 2 or not word[0].isupper() or not any(c.isalpha() for c in word)
+                        or tok.like_url or tok.like_email):
+                    continue
+                propn = tok.pos_ == "PROPN"
+                if not propn and (word.lower() in self.english or tok.lemma_.lower() in self.english):
+                    continue
+                mc.tokens.append((i, int(tok.idx), len(word), propn))
+            out.append(mc)
+        return out
+
+    def _model(self, text: str) -> list[ModelChunk]:
+        """``_model_pass(text)``, reusing the last result for the same text and settings when
+        the engine has a cache folder. An entry that can't be read, or doesn't fit the text,
+        is ignored and the model runs."""
+        if self.model_cache is None:
+            return self._model_pass(text)
+        key = hashlib.sha256((self._model_settings() + "\0" + text).encode("utf-8", "surrogatepass")).hexdigest()
+        self.model_used.add(key)
+        path = self.model_cache / f"{key}.json"
+        if path.is_file():
+            try:
+                chunks = _load_model_pass(json.loads(path.read_text(encoding="utf-8")), len(text))
+                self.model_reused += 1
+                return chunks
+            except Exception:   # damaged or cut short: run the model again
+                log.warning("cached model pass unreadable; running the model again")
+        chunks = self._model_pass(text)
+        try:
+            self.model_cache.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({
+                "schema": DETECT_SCHEMA, "chars": len(text),
+                "chunks": [[c.offset, c.found, c.capitals, c.tokens] for c in chunks],
+            }, separators=(",", ":")), encoding="utf-8")
+            tmp.replace(path)
+        except Exception:
+            log.warning("could not cache a model pass (the run goes on)")
+        return chunks
+
     def analyze(self, text: str, is_name: bool = False) -> Analysis:
-        """``is_name``: the text is a file or folder name, not a sentence."""
+        """``is_name``: the text is a file or folder name, not a sentence.
+
+        Two parts. The model pass (``_model``) is the slow one and depends only on the text,
+        the model and the keep and common-words lists, so a run keeps its result per text.
+        Everything else runs every time, on every text: the names.txt and VALUE matchers,
+        the misspelling passes, the pattern detectors, ``_filter`` (keep list, citations,
+        the profile's categories) and ``_misses``."""
         result = Analysis(text=text)
         candidates: list[Span] = []
+        name_hits: list[tuple[int, int, object]] = []
         docs = []
 
         # names.txt
@@ -553,6 +743,10 @@ class Engine:
                         ident = ident_for(kind_cat, hit.group(0))
                 candidates.append(Span(hit.start(), hit.end(), cat, f"names.txt ({m.variant})", ident,
                                        fixed=fixed, primary=primary, priority=prio, kind=m.kind))
+                if m.kind == "name":
+                    name_hits.append((hit.start(), hit.end(), entry))
+        # A listed name misspelled right beside one of those matches, typed text included.
+        candidates.extend(self._misspelled_beside(text, name_hits))
         for rx, entry in self.value_matchers:
             fixed = entry.placeholder_base
             ident = f"NAMES|{fixed}" if fixed else ident_for("VALUE", entry.canonical)
@@ -562,22 +756,16 @@ class Engine:
                                            fixed=fixed, primary=entry.canonical, priority=P_NAMES_STRUCT,
                                            kind="value"))
 
-        # Presidio + spaCy, chunked
-        for offset, chunk in _chunks(text):
-            artifacts = self.analyzer.nlp_engine.process_text(chunk, "en")
-            docs.append((offset, artifacts.tokens))
-            found = self.analyzer.analyze(
-                chunk, language="en", entities=list(PRESIDIO_ENTITIES),
-                score_threshold=self.profile.score_threshold, allow_list=self.allow_list,
-                allow_list_match="regex", nlp_artifacts=artifacts,
-            )
-            for r in found:
-                cat = PRESIDIO_ENTITIES[r.entity_type]
-                start, end = offset + r.start, offset + r.end
+        # Presidio + spaCy, chunked: the model pass, from the cache when the text was seen before.
+        for mc in self._model(text):
+            offset = mc.offset
+            docs.append((offset, mc.tokens))
+            for entity_type, r_start, r_end, name in mc.found:
+                cat = PRESIDIO_ENTITIES[entity_type]
+                start, end = offset + r_start, offset + r_end
                 start, end = _trim(text, start, end)
                 if end <= start:
                     continue
-                name = (r.recognition_metadata or {}).get("recognizer_name", "Presidio")
                 detector = "spaCy NER" if name == "SpacyRecognizer" else f"Presidio {name}"
                 prio = P_PERSON if cat == "PERSON" else (P_POLICY if cat in POLICY_CATEGORIES else P_STRUCT)
                 if cat == "PERSON" and _CYR_LETTER.search(text[start:end]):
@@ -585,9 +773,9 @@ class Engine:
                         candidates.append(Span(a, b, cat, detector, ident_for(cat, text[a:b]), priority=prio))
                     continue
                 candidates.append(Span(start, end, cat, detector, ident_for(cat, text[start:end]), priority=prio))
-            for a, b in self._capitals_names(chunk):
+            for a, b in mc.capitals:
                 candidates.append(Span(offset + a, offset + b, "PERSON", "spaCy NER (capitals)",
-                                       ident_for("PERSON", chunk[a:b]), priority=P_PERSON))
+                                       ident_for("PERSON", text[offset + a:offset + b]), priority=P_PERSON))
 
         # Our regexes
         for detector in patterns.ALL:
@@ -701,54 +889,91 @@ class Engine:
                         pieces.append((off + prev, off + cut, word[prev:cut], bool(cuts)))
                     prev = cut
             cands += pieces
-            pairs = [(a1, b2, w1 + w2) for (a1, b1, w1, _), (a2, b2, w2, _) in zip(pieces, pieces[1:])
+            pairs = [(a1, b2, w1, w2) for (a1, b1, w1, _), (a2, b2, w2, _) in zip(pieces, pieces[1:])
                      if text[b1:a2] == " "]
             for a, b, w, glued in cands:
                 entry = self._ocr_name_match(w, glued)
                 if entry is not None:
                     fixed = entry.placeholder_base
                     ident = f"NAMES|{fixed}" if fixed else ident_for("PERSON", entry.canonical)
-                    out.append(Span(a, b, "NAME" if fixed else "PERSON", "names.txt (OCR misspelling)", ident,
+                    out.append(Span(a, b, "NAME" if fixed else "PERSON", OCR_MISSPELLING, ident,
                                     fixed=fixed, primary=entry.canonical, priority=P_NAMES, kind="name"))
             # One name split by a space ("Exam ple"): the joined pieces, edit distance only.
-            for a, b, w in pairs:
-                entry = self._ocr_name_match(w, False, whole_word_only=True)
+            # Two ordinary words ("new man" beside a listed Newman) are a phrase far more often
+            # than a split name: they count only as the name exactly, with a capital first
+            # ("New man"). Otherwise the phrase would be redacted wherever OCR'd text has it,
+            # and recorded as that person's spelling.
+            for a, b, w1, w2 in pairs:
+                both = self._ordinary(w1) and self._ordinary(w2)
+                if both and not w1[:1].isupper():
+                    continue
+                entry = self._ocr_name_match(w1 + w2, False, whole_word_only=True, exact=both)
                 if entry is not None:
                     fixed = entry.placeholder_base
                     ident = f"NAMES|{fixed}" if fixed else ident_for("PERSON", entry.canonical)
-                    out.append(Span(a, b, "NAME" if fixed else "PERSON", "names.txt (OCR misspelling)", ident,
+                    out.append(Span(a, b, "NAME" if fixed else "PERSON", OCR_MISSPELLING, ident,
                                     fixed=fixed, primary=entry.canonical, priority=P_NAMES, kind="name"))
         return out
 
-    def _ocr_name_match(self, w: str, glued: bool, whole_word_only: bool = False):
-        """The names.txt entry an OCR'd word is a misreading of, or None.
+    def _ocr_name_match(self, w: str, glued: bool, whole_word_only: bool = False, tokens=None,
+                        exact: bool = False):
+        """The names.txt entry a word is a misreading of, or None (see ``name_word_match``).
+        ``tokens``: the (name word, entry) pairs to try, in order; every listed person's
+        by default."""
+        return name_word_match(w, self._fuzzy if tokens is None else tokens, self._ordinary, self.on_keep_list,
+                               glued=glued, whole_word_only=whole_word_only, exact=exact)
 
-        - A word that isn't an ordinary word: one edit from a name word (two for 7+
-          letters; 5 letters or fewer must keep the first letter), or starting with one
-          when the OCR ran it into more letters ("Grntstilowed").
-        - An ordinary word ("grant", "bill", "will") only when it is exactly the name and
-          the OCR shows it: run into the next word ("grantPed") or oddly capitalized ("GrAnt").
-          A plain "bill" on an invoice stays.
-        """
-        low = w.lower()
-        if len(low) < 3 or self.on_keep_list(w):
-            return None
-        ordinary = self._ordinary(low)
-        odd_case = not (w.islower() or w.isupper() or w.istitle())
-        for tok, entry in self._fuzzy:
-            if low == tok:
-                if not ordinary or glued or odd_case:
-                    return entry
-                continue
-            if ordinary or (len(tok) <= 5 and low[0] != tok[0]):
-                continue
-            limit = 2 if len(tok) >= 7 else 1
-            if _edit_distance(low, tok, limit) <= limit:
-                return entry
-            if not whole_word_only and len(low) > len(tok) + 1 and low[0] == tok[0]:
-                if any(_edit_distance(low[:n], tok, 1) <= 1 for n in (len(tok) - 1, len(tok), len(tok) + 1)):
-                    return entry
-        return None
+    def _misspelled_beside(self, text: str, hits: list[tuple[int, int, object]]) -> list[Span]:
+        """A listed name misspelled right beside a match of a listed name, in any text, typed
+        or OCR'd: "Quentin Fakertn", "Fakertn, Quentin".
+
+        ``hits``: (start, end, entry) of each names.txt name match. The word before and the
+        word after each one (same line, up to three separator characters away) is tried when
+        it is capitalized and not an ordinary word: against that person's own name words
+        first, then every listed person's. Whole words and edit distance only, so a longer
+        word that merely starts like a name stays. A match takes the placeholder of the
+        person whose name it is."""
+        if not hits or not self._fuzzy:
+            return []
+        import bisect
+
+        # The name matches, merged, to skip a word one of them already covers.
+        merged: list[list[int]] = []
+        for a, b in sorted((h[0], h[1]) for h in hits):
+            if merged and a <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        starts = [m[0] for m in merged]
+
+        def covered(a: int, b: int) -> bool:
+            i = bisect.bisect_right(starts, a)
+            return (i > 0 and merged[i - 1][1] > a) or (i < len(merged) and merged[i][0] < b)
+
+        out, seen = [], set()
+        for start, end, entry in hits:
+            ls = text.rfind("\n", 0, start) + 1
+            le = text.find("\n", end)
+            le = len(text) if le < 0 else le
+            before = _WORD_BEFORE.search(text[ls:start])
+            after = _WORD_AFTER.match(text[end:le])
+            beside = [(ls + before.start(1), ls + before.end(1))] if before else []
+            beside += [(end + after.start(1), end + after.end(1))] if after else []
+            for a, b in beside:
+                if (a, b) in seen:
+                    continue
+                seen.add((a, b))
+                w = text[a:b]
+                if not w[0].isupper() or self._ordinary(w) or covered(a, b):
+                    continue
+                own = [(tok, e) for tok, e in self._fuzzy if e is entry]
+                found = self._ocr_name_match(w, False, whole_word_only=True, tokens=own + self._fuzzy)
+                if found is not None:
+                    fixed = found.placeholder_base
+                    ident = f"NAMES|{fixed}" if fixed else ident_for("PERSON", found.canonical)
+                    out.append(Span(a, b, "NAME" if fixed else "PERSON", BESIDE_MISSPELLING, ident,
+                                    fixed=fixed, primary=found.canonical, priority=P_NAMES, kind="name"))
+        return out
 
     def _possessive_names(self, text: str, candidates: list[Span], is_name: bool) -> list[Span]:
         """The person in "Quentin's Truck Repair", which the model keeps as an organization.
@@ -867,6 +1092,12 @@ class Engine:
                         result.kept.append(Kept(a, b, piece, s.category,
                                                 f"keep list: {hit[2]}" if hit else "keep list", s.detector))
                         continue
+                    # What is left is ordinary words, none capitalized ("said hello" after a
+                    # name the model ran on past): not part of anyone's name. Redacted, the
+                    # phrase would go into the key as that person's spelling.
+                    rest = _WORD.findall(piece)
+                    if rest and all(not w[0].isupper() and self._ordinary(w) for w in rest):
+                        continue
                     final.append(Span(a, b, s.category, s.detector, ident_for("PERSON", piece), priority=s.priority))
                     claimed.append((a, b))
         final.sort(key=lambda s: s.start)
@@ -889,9 +1120,7 @@ class Engine:
                     if not (k.reason.startswith("policy") and k.category in {"LOCATION", "ORG", "NRP"})]
         covered += [(a, b) for a, b, _ in result.keep_hits]
         covered += [(a, b) for a, b, _ in result.protected]
-
-        def is_covered(a: int, b: int) -> bool:
-            return any(_overlaps(a, b, c0, c1) for c0, c1 in covered)
+        is_covered = _Cover(covered).overlaps
 
         def reason(a: int, b: int, propn: bool) -> str:
             for c0, c1, cat in looks_named:
@@ -901,28 +1130,33 @@ class Engine:
             return "proper noun not on any list" if propn else "not in the English word list"
 
         misses: list[tuple[int, int, str, str]] = []
-        for offset, doc in docs:
+        # ``docs``: per chunk, the tokens the model pass kept (ModelChunk.tokens): capitalized
+        # words that are no URL or email and that the model either tagged a proper noun or
+        # doesn't know as an English word. A run is such tokens side by side (consecutive
+        # indexes), each one not covered, not a common word and not a keep-list term.
+        for offset, tokens in docs:
             run: list = []
-            for tok in list(doc) + [None]:
+            for tok in [*tokens, None]:
                 flag = False
                 if tok is not None:
-                    a, b = offset + tok.idx, offset + tok.idx + len(tok.text)
-                    word = tok.text
-                    lower = word.lower()
-                    if (
-                        len(word) >= 2 and word[0].isupper() and any(c.isalpha() for c in word)
-                        and not tok.like_url and not tok.like_email and not is_covered(a, b)
-                        and lower not in self.common and not self.on_keep_list(word)
-                        and not (tok.pos_ != "PROPN" and (lower in self.english or tok.lemma_.lower() in self.english))
-                    ):
-                        flag = True
+                    index, idx, length, _propn = tok
+                    if run and index != run[-1][0] + 1:
+                        # A token the model pass left out stood between the two: the run ends.
+                        a = offset + run[0][1]
+                        b = offset + run[-1][1] + run[-1][2]
+                        misses.append((a, b, text[a:b], reason(a, b, any(t[3] for t in run))))
+                        run = []
+                    a, b = offset + idx, offset + idx + length
+                    word = text[a:b]
+                    flag = (not is_covered(a, b) and word.lower() not in self.common
+                            and not self.on_keep_list(word))
                 if flag:
                     run.append(tok)
                     continue
                 if run:
-                    a = offset + run[0].idx
-                    b = offset + run[-1].idx + len(run[-1].text)
-                    misses.append((a, b, text[a:b], reason(a, b, any(t.pos_ == "PROPN" for t in run))))
+                    a = offset + run[0][1]
+                    b = offset + run[-1][1] + run[-1][2]
+                    misses.append((a, b, text[a:b], reason(a, b, any(t[3] for t in run))))
                     run = []
         # A name-like ordinary word alone on a line ("Grace" in a contact list) is not
         # redacted, since it can't be told from a heading, but it is listed.
@@ -936,40 +1170,68 @@ class Engine:
         numbers_covered = [(s.start, s.end) for s in result.spans]
         numbers_covered += [(k.start, k.end) for k in result.kept if not k.reason.startswith("policy")]
         numbers_covered += [(a, b) for a, b, _ in (*result.keep_hits, *result.protected)]
+        number_covered = _Cover(numbers_covered).overlaps
         for a, b in patterns.long_numbers(text):
-            if not any(_overlaps(a, b, c0, c1) for c0, c1 in numbers_covered) and not re.fullmatch(r"\d{4}[-/ ]\d{1,2}[-/ ]\d{1,2}|\d{1,2}[-/ ]\d{1,2}[-/ ]\d{4}", text[a:b]):
+            if not number_covered(a, b) and not re.fullmatch(r"\d{4}[-/ ]\d{1,2}[-/ ]\d{1,2}|\d{1,2}[-/ ]\d{1,2}[-/ ]\d{4}", text[a:b]):
                 misses.append((a, b, text[a:b], "long number left in"))
         ocr = ocr_ranges(text)
-        result.misses = [(a, b, v, why, _miss_level(text, a, b, why, result.spans, ocr)) for a, b, v, why in misses]
+        result.misses = [(a, b, v, why, _miss_level(text, a, b, why, result.spans, ocr, focused=self.focused,
+                                                    ordinary=self._ordinary))
+                         for a, b, v, why in misses]
 
 
 # How likely a possible miss is to be personal data, so the review sheet can list the
 # likely ones first: hundreds of capitalized leftovers are too many to read one by one.
 MISS_LEVELS = ("likely", "check", "low")
 _NAME_LINE = re.compile(r"(?i)^[ \t>*]*(?:from|to|cc|bcc|sender|reply-to|attn|name|customer|signed)\b")
+# Focused review: the label must be followed by a colon ("From: ...", "Signed: ..."), so a
+# sentence that starts "To ..." or "Customer ..." is not taken for a name line. Or the line
+# has the shape of a field on an OCR'd paper form, as ``patterns.form_fields`` takes it: the
+# label in capitals, inside OCR'd text (forms print labels in capitals; OCR drops the colon),
+# and then at most five words.
+_NAME_LINE_COLON = re.compile(
+    r"(?i)^[ \t>*]*(?:from|to|cc|bcc|sender|reply-to|attn|name|customer|signed)[ \t]*:")
+_NAME_LINE_FORM = re.compile(
+    r"^[ \t]*(?:FROM|TO|CC|BCC|SENDER|REPLY-TO|ATTN|NAME|CUSTOMER|SIGNED)[ \t]+\S+(?:[ \t]+\S+){0,4}[ \t]*$")
 _PRONOUN_LINE = re.compile(r"(?i)\b(?:she|he|they)\b\W{0,4}\b(?:her|him|them)\b")
 _BESIDE = re.compile(r"[ \t,'’\"(]{0,3}")
 
 
 def _miss_level(text: str, a: int, b: int, why: str, spans: list[Span],
-                ocr: list[tuple[int, int]] | None = None) -> str:
+                ocr: list[tuple[int, int]] | None = None, focused: bool = False, ordinary=None) -> str:
     """likely: right next to a redacted name (the half nobody listed), or on an email header,
     a name field or a signature line. low: a word the model didn't take for a proper noun,
     or a single "proper noun" inside OCR'd text, where the model calls most OCR noise and
     catalogue codes proper nouns. check: everything else (proper nouns, things the model
-    called a place or a business, long numbers)."""
+    called a place or a business, long numbers).
+
+    ``focused`` (the profile's ``review``; a full review grades as it always did) changes two
+    things. A header or name-field line needs a colon after its label, or the shape of a
+    field on an OCR'd form (``_NAME_LINE_FORM``): a sentence that starts "To ..." no longer
+    makes every capitalized word in it "likely". And a "proper noun" made only of ordinary
+    words (``ordinary(word)``, the engine's word test) is "low": the model tags capitalized
+    headings and labels that way. Neither applies to a word right beside a redacted name."""
     for s in spans:
         if s.category not in {"PERSON", "NAME"} or s.kind not in {"", "name"}:
             continue
-        if (s.end <= a and _BESIDE.fullmatch(text[s.end:a])) or (b <= s.start and _BESIDE.fullmatch(text[b:s.start])):
+        # Beside: at most three separator characters apart (_BESIDE), so a name farther off
+        # than that is not looked at (the text between is not even sliced).
+        if ((0 <= a - s.end <= 3 and _BESIDE.fullmatch(text[s.end:a]))
+                or (0 <= s.start - b <= 3 and _BESIDE.fullmatch(text[b:s.start]))):
             return "likely"
     ls = text.rfind("\n", 0, a) + 1
     le = text.find("\n", b)
     le = len(text) if le < 0 else le
-    if _NAME_LINE.match(text[ls:le]):
+    line = text[ls:le]
+    if focused:
+        in_ocr = any(o0 <= ls < o1 for o0, o1 in (ocr or []))
+        if _NAME_LINE_COLON.match(line) or (in_ocr and _NAME_LINE_FORM.match(line)):
+            return "likely"
+    elif _NAME_LINE.match(line):
         return "likely"
-    prev = next((ln for ln in reversed(text[:ls].split("\n")) if ln.strip(" \t>")), "")
-    nxt = text[le + 1:].split("\n", 1)[0] if le < len(text) else ""
+    prev = _line_above(text, ls)
+    end = text.find("\n", le + 1) if le < len(text) else -1
+    nxt = text[le + 1:len(text) if end < 0 else end] if le < len(text) else ""
     if _CLOSING.match(prev) or _PRONOUN_LINE.search(nxt):
         return "likely"
     if why.startswith("not in the English"):
@@ -977,7 +1239,65 @@ def _miss_level(text: str, a: int, b: int, why: str, spans: list[Span],
     if (why.startswith("proper noun") and len(text[a:b].split()) == 1
             and any(o0 <= a < o1 for o0, o1 in (ocr or []))):
         return "low"
+    if focused and ordinary is not None and why.startswith("proper noun"):
+        words = _WORD.findall(text[a:b])
+        if words and all(ordinary(w) for w in words):
+            return "low"
     return "check"
+
+
+def _line_above(text: str, line_start: int) -> str:
+    """The nearest line above the one that starts at ``line_start`` that isn't blank (or only
+    quote marks), or "". Found by walking back line by line: this is asked once for every
+    possible miss, and splitting everything above each time made a long text slow."""
+    end = line_start - 1                    # the line break that ends the line above
+    while end >= 0:
+        start = text.rfind("\n", 0, end) + 1
+        line = text[start:end]
+        if line.strip(" \t>"):
+            return line
+        end = start - 1
+    return ""
+
+
+class _Cover:
+    """Intervals, asked many times whether a range overlaps any of them (``_overlaps``):
+    sorted by start, with the farthest end reached so far, so each question is one lookup."""
+
+    def __init__(self, intervals):
+        ordered = sorted(intervals)
+        self.starts = [a for a, _b in ordered]
+        self.reach: list[int] = []
+        far = None
+        for _a, b in ordered:
+            far = b if far is None or b > far else far
+            self.reach.append(far)
+
+    def overlaps(self, a: int, b: int) -> bool:
+        """True if some interval (c0, c1) has ``a < c1 and c0 < b``."""
+        i = bisect.bisect_left(self.starts, b)       # the intervals that start before b
+        return i > 0 and self.reach[i - 1] > a
+
+
+def _load_model_pass(data, chars: int) -> list[ModelChunk]:
+    """A cached model pass (``Engine._model``) back as chunks. Raises unless it has this
+    schema, was made of a text of this length, and every position lies inside that text."""
+    if data["schema"] != DETECT_SCHEMA or data["chars"] != chars:
+        raise ValueError("not this text")
+    out = []
+    for offset, found, capitals, tokens in data["chunks"]:
+        mc = ModelChunk(int(offset))
+        mc.found = [(str(e), int(a), int(b), str(n)) for e, a, b, n in found]
+        mc.capitals = [(int(a), int(b)) for a, b in capitals]
+        mc.tokens = [(int(i), int(idx), int(n), bool(propn)) for i, idx, n, propn in tokens]
+        ends = [b for _e, _a, b, _n in mc.found] + [b for _a, b in mc.capitals] + [idx + n for _i, idx, n, _p in mc.tokens]
+        starts = [a for _e, a, _b, _n in mc.found] + [a for a, _b in mc.capitals] + [idx for _i, idx, _n, _p in mc.tokens]
+        if mc.offset < 0 or any(x < 0 for x in starts) or any(mc.offset + x > chars for x in ends):
+            raise ValueError("positions outside the text")
+        if any(e not in PRESIDIO_ENTITIES for e, _a, _b, _n in mc.found):
+            raise ValueError("unknown entity")
+        out.append(mc)
+    return out
 
 
 def _trim(text: str, start: int, end: int) -> tuple[int, int]:

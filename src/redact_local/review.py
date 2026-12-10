@@ -48,15 +48,80 @@ def _table(headers: list[str], rows: list[list[str]], numeric: set[int] = frozen
 
 
 _LEVEL_RANK = {"likely": 0, "check": 1, "low": 2}
+LONG_NUMBER = "long number left in"      # the reason detect.Engine._misses gives a long number
+# Focused review: where a possible-miss value goes on the sheet (miss_groups).
+NEW, LOOK, ORDINARY, SEEN = "new_worth_reading", "worth_a_look", "probably_ordinary", "seen_before"
+
+
+def miss_values(files: list) -> dict[str, dict]:
+    """Every possible miss the run found, one entry per value (any case, any spacing): how
+    often, where, its most worrying level with the reason that goes with it, whether it is a
+    long number, and ``key``: ``ledger.miss_key`` of the value, the same function the
+    manifest's ``miss_keys`` come from, which ``clear`` adds to the ledger's ``misses_seen``."""
+    from redact_local import ledger
+
+    misses = defaultdict(lambda: {"count": 0, "files": set(), "why": "", "value": "", "level": "low",
+                                  "number": False, "key": ""})
+    for f in files:
+        if f.analysis is None:
+            continue
+        for a, where in [(f.analysis, f.source)] + [(na, f"{f.source} (file name)") for na in f.name_analyses]:
+            for _a, _b, value, why, level in a.misses:
+                r = misses[" ".join(value.split()).casefold()]
+                r["count"] += 1
+                r["files"].add(where)
+                # A value takes its most worrying level and the reason that goes with it.
+                if r["why"] == "" or _LEVEL_RANK[level] < _LEVEL_RANK[r["level"]]:
+                    r["why"], r["level"] = why, level
+                r["value"] = " ".join(value.split())
+                r["number"] = r["number"] or why == LONG_NUMBER
+                r["key"] = r["key"] or ledger.miss_key(value)
+    return misses
+
+
+def miss_groups(misses: dict[str, dict], seen: set[str]) -> dict[str, list[dict]]:
+    """Focused review: the values split four ways, each list with the most frequent first.
+
+    - new and worth reading: not seen before, and Likely or a long number. Listed open,
+      the Likely ones first.
+    - worth a look, probably ordinary: not seen before, the other two levels.
+    - seen before: its key is in the ledger's ``misses_seen``, so the value was a possible
+      miss in a file when the user cleared it. Whatever its level."""
+    groups: dict[str, list[dict]] = {NEW: [], LOOK: [], ORDINARY: [], SEEN: []}
+    for m in sorted(misses.values(), key=lambda m: (-m["count"], m["value"].casefold())):
+        if m["key"] in seen:
+            groups[SEEN].append(m)
+        elif m["level"] == "likely" or m["number"]:
+            groups[NEW].append(m)
+        else:
+            groups[LOOK if m["level"] == "check" else ORDINARY].append(m)
+    groups[NEW].sort(key=lambda m: m["level"] != "likely")
+    return groups
+
+
+def miss_counts(files: list, seen: set[str], focused: bool) -> dict:
+    """What the sheet lists under "Possible misses", as counts of values, for the run's
+    summary and console. ``write`` builds the sheet from the same two functions."""
+    misses = miss_values(files)
+    out = {"review": "focused" if focused else "full", "on_sheet": len(misses)}
+    if focused:
+        out.update({name: len(rows) for name, rows in miss_groups(misses, seen).items()})
+    return out
 
 
 def write(path: Path, *, matter: Path, out_dir: Path, profile, files: list, skipped: list[str],
-          names_info: dict, keep_count: int, totals: dict) -> None:
+          names_info: dict, keep_count: int, totals: dict, focused: bool = False,
+          misses_seen: set[str] = frozenset()) -> None:
+    """``focused`` (the profile's ``review``, unless the run asked for a full one): under
+    "Possible misses" only the values not seen before that are Likely or a long number are
+    listed open; the rest are folded away with counts (``miss_groups``). ``misses_seen``: the
+    ledger's keys of the possible misses in the files the user has cleared. A full review
+    lists every value under its level, as it always did."""
     redacted = defaultdict(lambda: {"count": 0, "files": set(), "detectors": set(), "category": "", "value": ""})
     kept = defaultdict(lambda: {"count": 0, "files": set(), "category": "", "reason": "", "value": ""})
     policy = defaultdict(lambda: {"count": 0, "files": set(), "category": "", "value": ""})
     keep_hits = defaultdict(lambda: {"count": 0, "files": set()})
-    misses = defaultdict(lambda: {"count": 0, "files": set(), "why": "", "value": "", "level": "low"})
+    misses = miss_values(files)
 
     for f in files:
         if f.analysis is None:
@@ -84,25 +149,58 @@ def write(path: Path, *, matter: Path, out_dir: Path, profile, files: list, skip
             for _a, _b, term in a.keep_hits:
                 keep_hits[term]["count"] += 1
                 keep_hits[term]["files"].add(where)
-            for _a, _b, value, why, level in a.misses:
-                key = " ".join(value.split()).casefold()
-                r = misses[key]
-                r["count"] += 1
-                r["files"].add(where)
-                # A value takes its most worrying level and the reason that goes with it.
-                if r["why"] == "" or _LEVEL_RANK[level] < _LEVEL_RANK[r["level"]]:
-                    r["why"], r["level"] = why, level
-                r["value"] = " ".join(value.split())
+
+    def miss_row(m: dict) -> list[str]:
+        return [_e(m["value"]), str(m["count"]), _where(m["files"]), _e(m["why"])]
 
     def miss_rows_at(level: str) -> list[list[str]]:
         return [
-            [_e(m["value"]), str(m["count"]), _where(m["files"]), _e(m["why"])]
+            miss_row(m)
             for m in sorted(misses.values(), key=lambda m: (-m["count"], m["value"].casefold()))
             if m["level"] == level
         ]
 
     likely_rows, check_rows, low_rows = miss_rows_at("likely"), miss_rows_at("check"), miss_rows_at("low")
     miss_rows = likely_rows + check_rows + low_rows
+    miss_headers = ["Text left in", "Times", "Where", "Why listed"]
+    if focused:
+        groups = {name: [miss_row(m) for m in rows] for name, rows in miss_groups(misses, misses_seen).items()}
+        misses_section = f"""<h2>Possible misses ({len(miss_rows)})</h2>
+<p class=small>Capitalized words and long numbers left in the output that aren't on a keep list or in
+the English word list. Most are harmless. This is a focused review (the profile's <code>review</code>
+setting): only the values you haven't seen before that are likely to be personal data, or are long
+numbers, are listed open. The rest are folded away below with their counts; click a line to open it.
+<code>run --full-review</code> lists every value under its level.</p>
+<h3>New and worth reading ({len(groups[NEW])})</h3>
+<p class=small>Not in any file you have cleared, and either right next to a redacted name (often the half
+nobody listed), on an email header, a name field or a signature line, or a long number. Read every one.</p>
+{_table(miss_headers, groups[NEW], {1})}
+<details><summary>Worth a look ({len(groups[LOOK])})</summary>
+<p class=small>Not seen before: proper nouns no list explains, and words the model called a place or a business.</p>
+{_table(miss_headers, groups[LOOK], {1})}</details>
+<details><summary>Probably ordinary words ({len(groups[ORDINARY])})</summary>
+<p class=small>Not seen before: capitalized words the model didn't take for names (headings, misspellings,
+OCR noise), and capitalized ordinary words it did.</p>
+{_table(miss_headers, groups[ORDINARY], {1})}</details>
+<details><summary>Seen before ({len(groups[SEEN])})</summary>
+<p class=small>Values that were possible misses in a file when you cleared it
+(<code>redact-local clear</code>), wherever they turn up now and whatever their level.</p>
+{_table(miss_headers, groups[SEEN], {1})}</details>"""
+    else:
+        misses_section = f"""<h2>Possible misses ({len(miss_rows)})</h2>
+<p class=small>Capitalized words and long numbers left in the output that aren't on a keep list or in
+the English word list. Most are harmless. Look for people, usernames and account numbers.
+They are listed from most to least likely to be personal data.</p>
+<h3>Likely ({len(likely_rows)})</h3>
+<p class=small>Right next to a redacted name (often the half nobody listed), or on an email header,
+a name field or a signature line. Read every one.</p>
+{_table(miss_headers, likely_rows, {1})}
+<h3>Worth a look ({len(check_rows)})</h3>
+<p class=small>Proper nouns no list explains, words the model called a place or a business, and long numbers.</p>
+{_table(miss_headers, check_rows, {1})}
+<details><summary>Probably ordinary words ({len(low_rows)})</summary>
+<p class=small>Capitalized words the model didn't take for names: headings, misspellings, OCR noise.</p>
+{_table(miss_headers, low_rows, {1})}</details>"""
     red_rows = [
         [f"<span class=ph>[{_e(ph)}]</span>", _e(r["value"]), _e(r["category"]), str(r["count"]),
          _e(", ".join(sorted(r["detectors"]))), _where(r["files"])]
@@ -233,20 +331,7 @@ The lists carry over, so the next document of the same kind should need few or n
 {totals['redactions']} redaction(s), {totals['distinct']} distinct value(s) ·
 {totals['misses']} possible miss(es) · {totals['blocked']} network attempt(s) blocked</p>
 
-<h2>Possible misses ({len(miss_rows)})</h2>
-<p class=small>Capitalized words and long numbers left in the output that aren't on a keep list or in
-the English word list. Most are harmless. Look for people, usernames and account numbers.
-They are listed from most to least likely to be personal data.</p>
-<h3>Likely ({len(likely_rows)})</h3>
-<p class=small>Right next to a redacted name (often the half nobody listed), or on an email header,
-a name field or a signature line. Read every one.</p>
-{_table(["Text left in", "Times", "Where", "Why listed"], likely_rows, {1})}
-<h3>Worth a look ({len(check_rows)})</h3>
-<p class=small>Proper nouns no list explains, words the model called a place or a business, and long numbers.</p>
-{_table(["Text left in", "Times", "Where", "Why listed"], check_rows, {1})}
-<details><summary>Probably ordinary words ({len(low_rows)})</summary>
-<p class=small>Capitalized words the model didn't take for names: headings, misspellings, OCR noise.</p>
-{_table(["Text left in", "Times", "Where", "Why listed"], low_rows, {1})}</details>
+{misses_section}
 
 <h2>Redacted ({len(red_rows)})</h2>
 {_table(["Placeholder", "Original", "Category", "Times", "Detected by", "Where"], red_rows, {3})}

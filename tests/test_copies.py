@@ -67,8 +67,9 @@ def test_copies_go_to_the_private_folder_and_the_output_stays_text(ran):
     for name in ("form.docx", "letter.pdf", "shot.png"):
         assert (private / name).is_file() and (out / f"{name}.txt").is_file()
     # The folder Claude reads holds text only: the copies leave the matter through publish.
+    # (_cleared.json: the outputs the user has cleared, by name, and counts.)
     assert sorted(p.name for p in out.rglob("*") if p.is_file()) == [
-        "_summary.json", "form.docx.txt", "letter.pdf.txt", "shot.png.txt"]
+        "_cleared.json", "_summary.json", "form.docx.txt", "letter.pdf.txt", "shot.png.txt"]
     cp = result.summary["copies"]
     assert cp["written"] == 3 and cp["withheld"] == 0 and cp["not_made"] == 0 and cp["failed"] == 0
     assert cp["by_type"] == {"docx": 1, "image": 1, "pdf": 1}

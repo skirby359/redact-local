@@ -4,11 +4,13 @@ Layout, for a matter folder ``X``:
 
     X\                    the originals (never modified)
     X\_redact\            private: names.txt, keep.txt, key.csv, review.html,
-                          manifest.json, run.log. Claude never reads this.
+                          manifest.json, cleared.json (the files the user cleared:
+                          ledger.py), run.log. Claude never reads this.
     X\redacted\           one .txt per source file, names redacted too, plus
-                          _summary.json (counts only). Claude reads this after
-                          the user has checked review.html. Never read as input.
-                          Text only: no pictures.
+                          _summary.json (counts only) and _cleared.json (the
+                          outputs that are cleared and have nothing open, and how
+                          many wait). Claude reads this after the user has checked
+                          review.html. Never read as input. Text only: no pictures.
     X\_redact\copies\    redacted copies of Word files, PDFs and images in their own
                           format (pictures show what OCR didn't read). Private: they
                           leave the matter only through ``publish``.
@@ -34,10 +36,13 @@ from redact_local import netguard
 
 netguard.install()
 
+import hashlib  # noqa: E402
+import io  # noqa: E402
 import json  # noqa: E402
 import logging  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
+import time  # noqa: E402
 import uuid  # noqa: E402
 from collections import Counter  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
@@ -74,6 +79,7 @@ class FileResult:
     copy: object = None             # copies.CopyResult, when a redacted copy was attempted
     left_in: int = 0                # opt-in: occurrences left in on purpose (text and file name)
     withheld_pages: int = 0         # pages blanked whole (identity documents, names.txt PAGES lines)
+    sha256: str = ""                # of the original's bytes (the manifest's "sources" record)
 
 
 @dataclass
@@ -96,6 +102,9 @@ class RunResult:
     left_in: tuple[int, int] = (0, 0)  # opt-in: (occurrences, distinct values) left in the output
     pending: int = 0                  # opt-in: listed values still redacted until the user saves names.txt
     client_seeded: bool = False       # an active CLIENT line was added from the matter folder's name
+    # Private (source names): which sources this pass found new or changed since the last run,
+    # and which unchanged ones it kept as they were or wrote again. The console counts them.
+    reuse: dict = field(default_factory=dict)
     legacy_out: Path | None = None    # an older "<matter> - redacted" folder, left alone
     drafts_dir: Path | None = None    # <matter>\_drafts, when present: not read as input
     public_dir: Path | None = None    # <matter>\_public, when present: not read as input, not redacted
@@ -124,6 +133,7 @@ def _check_out_dir(out_dir: Path, private: Path) -> None:
         if not any(out_dir.iterdir()):
             return
         for marker, key, want in ((out_dir / "_summary.json", "tool", "redact-local"),
+                                  (out_dir / "_cleared.json", "tool", "redact-local"),
                                   (private / "manifest.json", "out_dir", OUT_NAME)):
             try:
                 if json.loads(marker.read_text(encoding="utf-8")).get(key) == want:
@@ -590,24 +600,45 @@ def _withhold_pages(fr: FileResult, names_file: names.NamesFile, profile) -> Non
 
 
 CACHE = "cache"   # <matter>\_redact\cache\: extracted text and OCR layout per original, by content hash
+COPY_CACHE = "copies"   # <matter>\_redact\cache\copies\: the same for each redacted copy read back
+MODEL_CACHE = "model"   # <matter>\_redact\cache\model\: what the model found in each text (detect.Engine._model)
 
 
 def _extractor_fingerprint() -> str:
-    """Changes whenever the code that turns a file into text changes, or the OCR models do:
-    a cached extraction from older code is not reused."""
+    """Changes when the text a file yields does: ``extract.EXTRACT_SCHEMA`` (bumped on
+    purpose, see extract.py) or the OCR models. A cached extraction made under another
+    fingerprint is not reused.
+
+    Not the tool's version and not a hash of its source files, as it was through 0.4.0: an
+    upgrade that leaves the text alone no longer reads every file again (OCR included), and
+    no longer hands a cleared file new OCR text to look at."""
     import hashlib
 
-    from redact_local import docxml, extract as ex, textnorm
+    from redact_local import extract as ex
 
-    h = hashlib.sha256(__version__.encode())
-    for mod in (ex, textnorm, docxml):
-        try:
-            h.update(Path(mod.__file__).read_bytes())
-        except OSError:
-            h.update(b"?")
-    cyr = ex.cyrillic_model_path()
-    h.update(str(cyr.name if cyr else "").encode())
-    return h.hexdigest()[:16]
+    return hashlib.sha256(f"extract schema {ex.EXTRACT_SCHEMA}; {ex.ocr_models_id()}".encode()).hexdigest()[:16]
+
+
+# The fingerprint 0.4.0 computed (its version, the bytes of extract.py, textnorm.py and
+# docxml.py, the Cyrillic model's file name), by whether the Cyrillic model is installed:
+# first with the three files checked out with CRLF line endings (git on Windows), then LF.
+# Schema 1 is by definition the text 0.4.0 yields, so a cache entry written under one of
+# these holds exactly what schema 1 would read, and is taken over (_extract_cached) instead
+# of reading the file again. Entries written by any other code are not recognized and are
+# read again once. Delete this, and the lines that use it, when EXTRACT_SCHEMA leaves 1.
+_FINGERPRINTS_0_4_0 = {
+    False: ("a551d9558385a0a8", "d1b86ac900ba0222"),
+    True: ("aaaedbc463e48899", "71947d87f6bef659"),
+}
+
+
+def _earlier_fingerprints() -> tuple[str, ...]:
+    """Fingerprints of earlier code whose cached extractions are still good (see above)."""
+    from redact_local import extract as ex
+
+    if ex.EXTRACT_SCHEMA != 1:
+        return ()
+    return _FINGERPRINTS_0_4_0[ex.cyrillic_model_path() is not None]
 
 
 def _extract_cached(p: Path, cache_dir: Path, fingerprint: str, used: set[str]):
@@ -622,11 +653,24 @@ def _extract_cached(p: Path, cache_dir: Path, fingerprint: str, used: set[str]):
     from redact_local.extract import extract
 
     try:
-        key = hashlib.sha256(fingerprint.encode() + p.read_bytes()).hexdigest()
+        data = p.read_bytes()
     except OSError:
         return extract(p)
+    key = hashlib.sha256(fingerprint.encode() + data).hexdigest()
     used.add(key)
     path = cache_dir / f"{key}.pkl"
+    if not path.is_file() and fingerprint == _extractor_fingerprint():
+        # Written by 0.4.0 under its own fingerprint: the same text, so the entry is renamed
+        # to today's key rather than the file being read (and OCR'd) again.
+        for old in _earlier_fingerprints():
+            earlier = cache_dir / f"{hashlib.sha256(old.encode() + data).hexdigest()}.pkl"
+            if earlier.is_file():
+                try:
+                    earlier.replace(path)
+                except OSError:
+                    log.warning("could not take over an earlier cached extraction; reading the file again")
+                break
+    del data
     if path.is_file():
         try:
             with path.open("rb") as fh:
@@ -647,11 +691,23 @@ def _extract_cached(p: Path, cache_dir: Path, fingerprint: str, used: set[str]):
     return ex
 
 
-def _prune_cache(cache_dir: Path, used: set[str]) -> None:
-    """After a whole-matter run: drop cached extractions of files no longer in the matter."""
+def read_copy_back(p: Path, private: Path):
+    """``extract(p)`` for a redacted copy, cached like an original's.
+
+    A run reads each copy back to see that nothing redacted can still be read in it, and
+    ``check`` reads the same file again: OCR of a scanned page both times. The cache is
+    keyed by the copy's bytes, so check (and a rerun that writes the same copy) reuses the
+    run's reading, and a copy that changed is read again."""
+    return _extract_cached(p, private / CACHE / COPY_CACHE, _extractor_fingerprint(), set())
+
+
+def _prune_cache(cache_dir: Path, used: set[str], pattern: str = "*.pkl") -> None:
+    """After a whole-matter run: drop cached extractions of files no longer in the matter
+    (in the copies' cache: of copies this run neither wrote nor kept; in the model's cache,
+    ``pattern`` "*.json": of texts this run didn't analyze)."""
     if not cache_dir.is_dir():
         return
-    for f in cache_dir.glob("*.pkl"):
+    for f in cache_dir.glob(pattern):
         if f.stem not in used:
             try:
                 f.unlink()
@@ -673,13 +729,20 @@ def _open_log(private: Path) -> tuple[Path, logging.Handler]:
 def run(
     path: str | os.PathLike, profile_name: str = "client", config: str | os.PathLike | None = None,
     suggest_names: bool = False, convert: bool = False, copies: bool = True, use_cache: bool = True,
+    full_review: bool = False,
 ) -> RunResult:
     """Redact a matter. People the scan finds are added to names.txt, commented out,
     while names.txt is still the blank template, or always with ``suggest_names``.
 
     An opt-in profile lists every value found, on every run, and leaves in the ones whose
     line the user has seen and left commented out. ``convert`` switches a matter whose
-    names.txt was written before opt-in."""
+    names.txt was written before opt-in.
+
+    ``use_cache`` False (``run --no-cache``): read every file again, run the model over every
+    text again, and write every output and copy again. What is redacted is the same either
+    way: the caches and the files kept from the last run only save the work of making the
+    same thing twice. ``full_review``: grade possible misses and lay out the review sheet as
+    a full review does, whatever the profile's ``review`` says (it can only widen)."""
     matter, scope = matter_paths(path)
     private = matter / PRIVATE
     private.mkdir(exist_ok=True)
@@ -688,7 +751,7 @@ def run(
     log_path, handler = _open_log(private)
     try:
         result = _run(matter, scope, private, out_dir, log_path, profile_name, config, suggest_names, convert,
-                      copies, use_cache)
+                      copies, use_cache, full_review)
         legacy = legacy_out_dir(matter)
         result.legacy_out = legacy if legacy.is_dir() else None
         drafts = matter / DRAFTS
@@ -702,8 +765,9 @@ def run(
 
 
 def _run(matter, scope, private, out_dir, log_path, profile_name, config, suggest_names=False, convert=False,
-         make_copies=True, use_cache=True) -> RunResult:
-    from redact_local.detect import Engine
+         make_copies=True, use_cache=True, full_review=False) -> RunResult:
+    from redact_local import ledger
+    from redact_local.detect import MISSPELLINGS, Engine
     from redact_local.extract import extract
 
     cfg = config_dir(config)
@@ -760,7 +824,12 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
         if normalize_term(term) not in seen:
             seen.add(normalize_term(term))
             keep_terms.append(term)
-    engine = Engine(profile, keep_terms, load_common_words(cfg), names_file)
+    # Focused review (the profile's ``review``): how possible misses are graded and how the
+    # review sheet lists them. What is redacted doesn't depend on it.
+    focused = profile.review == "focused" and not full_review
+    cache_dir = private / CACHE
+    engine = Engine(profile, keep_terms, load_common_words(cfg), names_file,
+                    model_cache=cache_dir / MODEL_CACHE if use_cache else None, focused=focused)
 
     scope_rel = scope.relative_to(matter) if scope is not None else None
     if scope is not None and scope.is_file():
@@ -774,16 +843,31 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
 
     # Pass 1: extract and detect. Extraction (OCR) is cached by file content.
     results: list[FileResult] = []
-    cache_dir, fingerprint, cache_used = private / CACHE, _extractor_fingerprint(), set()
+    fingerprint, cache_used = _extractor_fingerprint(), set()
+    # Seconds spent reading files (OCR included), detecting, making copies and reading the
+    # copies back: summary["timing"], for the console's Time line.
+    timing = {"read": 0.0, "detect": 0.0, "copies": 0.0, "copies_read_back": 0.0}
+    started = time.perf_counter()
     for p in files:
         rel = p.relative_to(matter)
         fr = FileResult(source=str(rel), path=p)
         fr.name_parts = [_display(part) for part in rel.parent.parts] + [_display(rel.stem)]
+        t0 = time.perf_counter()
         fr.name_analyses = [_analyze_name(engine, part) for part in fr.name_parts]
+        timing["detect"] += time.perf_counter() - t0
         try:
-            fr.extracted = _extract_cached(p, cache_dir, fingerprint, cache_used) if use_cache else extract(p)
-            fr.analysis = _analyze_text(engine, fr.extracted.text)
-            _withhold_pages(fr, names_file, profile)
+            t0 = time.perf_counter()
+            try:
+                fr.sha256 = ledger.file_hash(p)
+                fr.extracted = _extract_cached(p, cache_dir, fingerprint, cache_used) if use_cache else extract(p)
+            finally:
+                timing["read"] += time.perf_counter() - t0
+            t0 = time.perf_counter()
+            try:
+                fr.analysis = _analyze_text(engine, fr.extracted.text)
+                _withhold_pages(fr, names_file, profile)
+            finally:
+                timing["detect"] += time.perf_counter() - t0
         except SafeError as exc:
             fr.error = str(exc)
             log.warning("file failed: %s: %s", rel, exc)
@@ -794,6 +878,9 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
 
     if use_cache and scope is None:
         _prune_cache(cache_dir, cache_used)
+        # Every text is analyzed in pass 1 (file and folder names too), so the model's cache
+        # can be pruned here: what is left is what this run used.
+        _prune_cache(cache_dir / MODEL_CACHE, engine.model_used, "*.json")
 
     # Pass 2: placeholders, consistent across files and with earlier runs.
     all_spans = [s for fr in results for a in ([*fr.name_analyses, fr.analysis] if fr.analysis else fr.name_analyses) for s in a.spans]
@@ -803,7 +890,13 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
             for s in a.spans:
                 if s.detector.startswith(WITHHELD):
                     continue      # a blanked page: its placeholder is fixed and nothing goes in the key
-                s.placeholder = registry.assign(s.ident, s.category, a.text[s.start:s.end], fixed=s.fixed, primary=s.primary)
+                value = a.text[s.start:s.end]
+                if s.detector in MISSPELLINGS and s.primary and len(re.findall(r"[^\W_]+", value)) != 1:
+                    # Two pieces OCR split ("Fakert on"): redacted here, but not a spelling to
+                    # look for elsewhere. In the key, check would search every file for it, in
+                    # any case, as that person's known value. The name itself goes in instead.
+                    value = s.primary
+                s.placeholder = registry.assign(s.ident, s.category, value, fixed=s.fixed, primary=s.primary)
 
     # People the model found, written into names.txt commented out for the user to confirm.
     # names.txt was parsed above, so this doesn't change what this run redacts.
@@ -849,8 +942,23 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
     manifest: dict[str, str] = {}
     copies_dir = private / COPIES
     copies_made: dict[str, str] = {}     # source -> redacted copy, relative to copies_dir
+    copies_read: set[str] = set()        # cache keys of the copies this run read back
+    copy_cache = cache_dir / COPY_CACHE
+
+    def read_back(path: Path):
+        """A copy read back as a run reads an original, cached for check (see read_copy_back)."""
+        t0 = time.perf_counter()
+        try:
+            return _extract_cached(path, copy_cache, fingerprint, copies_read) if use_cache else extract(path)
+        finally:
+            timing["copies_read_back"] += time.perf_counter() - t0
+
     copies_base = copies_dir            # where the last run's copies are (see below)
     publish_names: dict[str, list[str]] = {}   # source -> name parts for publish (see publish.py)
+    # source -> hashes, redacted intervals and counts, no values: what tells whether a file
+    # the user cleared is still as it was (ledger.py).
+    sources: dict[str, dict] = {}
+    left_matchers = _left_in_matchers(registry, leave)
     if manifest_path.is_file():
         try:
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -862,31 +970,93 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
                 # Copies made before they moved to _redact\copies sit in the output folder.
                 copies_base = copies_dir if data.get("copies_dir") == COPIES else out_dir
                 publish_names = data.get("publish_names", {})
+                sources = data["sources"] if isinstance(data.get("sources"), dict) else {}
         except (ValueError, AttributeError):
             manifest = {}
     stale_left = 0
+    # The list of outputs open to read describes the outputs this run is about to replace:
+    # emptied first, so a run that stops partway leaves no list of files it has changed.
     try:
-        # Remove this scope's previous outputs: a rerun may name them differently
-        # (a name newly added to names.txt), and the old name must not linger.
-        for table, base_dir in ((manifest, out_dir), (copies_made, copies_base)):
-            out_root = base_dir.resolve()
-            for source, rel in list(table.items()):
-                if not _in_scope(source, scope_rel):
-                    continue
-                target = (base_dir / rel).resolve()
-                try:
-                    if target.is_file() and out_root in target.parents:
-                        target.unlink()
-                    del table[source]
-                    publish_names.pop(source, None)
-                except OSError:
-                    stale_left += 1
-                    log.exception("could not remove an earlier output: %s", rel)
-        _prune_empty_dirs(out_dir)
-        if copies_dir.is_dir():
-            _prune_empty_dirs(copies_dir)
+        ledger.write_public(private, out_dir, None)
+    except OSError:
+        try:
+            (out_dir / ledger.PUBLIC).unlink(missing_ok=True)
+        except OSError:
+            stale_left += 1       # reported like an earlier output that couldn't be removed
+            log.exception("could not empty or remove the list of cleared outputs")
+    # What the last run left that this one can keep (not with --no-cache, which writes
+    # everything again). A source whose bytes are the same and for which this run decided the
+    # same (``_decision``: the profile, the text, every redaction's place and placeholder)
+    # keeps its output file for now; whether it is written again is settled below, by
+    # comparing the file with the very bytes this run would write. Its copy is kept when it
+    # would also be made from the same things (``_copy_basis``) and the file still has the
+    # hash the last run recorded: making a copy and reading it back (OCR) is the slow part.
+    # Anything else is removed first, as it always was.
+    ordinary = engine.english | engine.common
+    trust = copies.Trust.from_profile(profile)
+    copy_settings = _copy_settings(fingerprint, trust, ordinary) if make_copies else ""
+    old_sources = dict(sources)
+    decisions: dict[str, str] = {}
+    bases: dict[str, str] = {}               # source -> what its copy is made from, as a hash
+    keep_output: set[str] = set()            # sources whose earlier output file stays where it is
+    keep_copy: dict[str, object] = {}        # source -> the earlier copy's result (copies.CopyResult)
+    kept_copy_keys: dict[str, str] = {}      # source -> the kept copy's key in the read-back cache
+    for fr in results:
+        if fr.analysis is None:
+            continue
+        decisions[fr.source] = _decision(fr, profile.name)
+        kind = copies.FORMATS.get(fr.path.suffix.lower())
+        wants_copy = make_copies and kind in profile.copies
+        if wants_copy:
+            bases[fr.source] = _copy_basis(fr, decisions[fr.source], copy_settings)
+        rec = sources.get(fr.source)
+        if (not use_cache or not isinstance(rec, dict) or not fr.sha256 or rec.get("sha256") != fr.sha256
+                or rec.get("decision") != decisions[fr.source] or fr.source not in manifest):
+            continue
+        keep_output.add(fr.source)
+        stored = _stored_copy(rec.get("copy"))
+        if not wants_copy or stored is None or rec.get("copy_basis") != bases[fr.source]:
+            continue
+        if stored.status != "written":
+            keep_copy[fr.source] = stored    # withheld, for a reason that still holds (_stored_copy)
+        elif copies_base == copies_dir and fr.source in copies_made and rec.get("copy_sha256"):
+            digest, cache_key = _copy_hashes(copies_dir / copies_made[fr.source], fingerprint)
+            if digest == rec["copy_sha256"]:
+                keep_copy[fr.source], kept_copy_keys[fr.source] = stored, cache_key
 
-        used = {v.casefold() for v in manifest.values()}
+    def discard(table: dict, base_dir: Path, source: str) -> None:
+        """Remove an earlier output (or copy) and its entry."""
+        nonlocal stale_left
+        rel = table[source]
+        target = (base_dir / rel).resolve()
+        try:
+            if target.is_file() and base_dir.resolve() in target.parents:
+                target.unlink()
+            del table[source]
+            if table is manifest:
+                publish_names.pop(source, None)
+                sources.pop(source, None)
+        except OSError:
+            stale_left += 1
+            log.exception("could not remove an earlier output: %s", rel)
+
+    reuse: dict[str, list[str]] = {"new": [], "changed": [], "kept": [], "rewritten": []}
+    try:
+        # Remove this scope's previous outputs, except the ones kept above: those of sources
+        # that are gone, changed, or decided differently. A rerun may name them differently
+        # (a name newly added to names.txt), and the old name must not linger.
+        for source in list(manifest):
+            if _in_scope(source, scope_rel) and source not in keep_output:
+                discard(manifest, out_dir, source)
+        for source in list(copies_made):
+            if _in_scope(source, scope_rel) and not (source in keep_copy and keep_copy[source].status == "written"):
+                discard(copies_made, copies_base, source)
+
+        # The name of every output this run writes, in order, as if nothing were kept: a kept
+        # file must be the one that would be written, under the name it would be given.
+        used = {v.casefold() for s, v in manifest.items() if s not in keep_output}
+        plan: dict[str, tuple[list[str], Path]] = {}
+        renamed: list[tuple[dict, Path, str]] = []
         for fr in results:
             if fr.analysis is None:
                 continue
@@ -898,30 +1068,86 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
             while str(candidate).casefold() in used:
                 candidate = base / f"{parts[-1]} ({n}).{ext}.txt"
                 n += 1
-            try:
-                body = render(fr.analysis.text, fr.analysis.spans)
-                target = out_dir / candidate
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(_header(profile.name, fr) + body.rstrip() + "\n", encoding="utf-8")
-            except OSError:
-                fr.error = "The output file could not be written (details in run.log)."
-                log.exception("could not write output for %s", fr.source)
-                continue
             used.add(str(candidate).casefold())
+            plan[fr.source] = (parts, candidate)
+            # Kept so far, but it would get another name now (another file took its name), or
+            # its copy can't be kept after all: removed before anything is written.
+            if fr.source in keep_output and manifest.get(fr.source) != str(candidate):
+                keep_output.discard(fr.source)
+                renamed.append((manifest, out_dir, fr.source))
+            stored = keep_copy.get(fr.source)
+            if stored is not None and (fr.source not in keep_output or fr.error is not None or (
+                    stored.status == "written" and copies_made.get(fr.source) != str(candidate)[: -len(".txt")])):
+                del keep_copy[fr.source]
+                if stored.status == "written":
+                    renamed.append((copies_made, copies_base, fr.source))
+        for table, base_dir, source in renamed:
+            discard(table, base_dir, source)
+        _prune_empty_dirs(out_dir)
+        if copies_dir.is_dir():
+            _prune_empty_dirs(copies_dir)
+
+        for fr in results:
+            if fr.analysis is None:
+                continue
+            parts, candidate = plan[fr.source]
+            target = out_dir / candidate
+            body = render(fr.analysis.text, fr.analysis.spans)
+            data = _text_bytes(_header(profile.name, fr) + body.rstrip() + "\n")
+            digest = hashlib.sha256(data).hexdigest()
+            wrote = made = False
+            # A kept output is left alone only if it is, byte for byte, what would be written.
+            if not (fr.source in keep_output and ledger.file_hash(target) == digest):
+                try:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+                    wrote = True
+                except OSError:
+                    fr.error = "The output file could not be written (details in run.log)."
+                    log.exception("could not write output for %s", fr.source)
+                    if fr.source in keep_output:
+                        stale_left += 1      # the earlier output is still there, under its manifest entry
+                    continue
             fr.output = str(candidate)
             manifest[fr.source] = fr.output
             publish_names[fr.source] = _publish_parts(fr, parts)
             kind = copies.FORMATS.get(fr.path.suffix.lower())
+            copy_digest = ""
             if make_copies and kind in profile.copies and fr.error is None:
                 copy_rel = Path(str(candidate)[: -len(".txt")])
-                (copies_dir / copy_rel).parent.mkdir(parents=True, exist_ok=True)
-                fr.copy = copies.make_copy(fr.path, copies_dir / copy_rel, fr.extracted, fr.analysis,
-                                           engine.english | engine.common, copies.Trust.from_profile(profile))
-                if fr.copy.status == "written":
-                    copies_made[fr.source] = str(copy_rel)
+                stored = keep_copy.get(fr.source)
+                if stored is not None:
+                    # The copy the last run made from the same file and the same decisions: not
+                    # made again and not read back again. Its counts go into this run's summary.
+                    fr.copy = stored
+                    if stored.status == "written":
+                        stored.path = copies_dir / copy_rel
+                        copy_digest = old_sources[fr.source]["copy_sha256"]
+                        copies_read.add(kept_copy_keys[fr.source])
+                else:
+                    made = True
+                    (copies_dir / copy_rel).parent.mkdir(parents=True, exist_ok=True)
+                    t0, read_before = time.perf_counter(), timing["copies_read_back"]
+                    fr.copy = copies.make_copy(fr.path, copies_dir / copy_rel, fr.extracted, fr.analysis,
+                                               ordinary, trust, read_back=read_back)
+                    timing["copies"] += time.perf_counter() - t0 - (timing["copies_read_back"] - read_before)
+                    if fr.copy.status == "written":
+                        copies_made[fr.source] = str(copy_rel)
+                        copy_digest = ledger.file_hash(copies_dir / copy_rel)
+            sources[fr.source] = _source_record(fr, decisions[fr.source], left_matchers, digest, copy_digest,
+                                                bases.get(fr.source, ""))
+            before = old_sources.get(fr.source)
+            if not isinstance(before, dict):
+                reuse["new"].append(fr.source)
+            elif not fr.sha256 or before.get("sha256") != fr.sha256:
+                reuse["changed"].append(fr.source)
+            else:
+                reuse["rewritten" if wrote or made else "kept"].append(fr.source)
+        if use_cache and scope is None:
+            _prune_cache(copy_cache, copies_read)
     finally:
         registry.save()
-        manifest_path.write_text(json.dumps({
+        manifest_path.write_text(ledger.dumps({
             "out_dir": OUT_NAME, "outputs": manifest, "copies_dir": COPIES, "copies": copies_made,
             "publish_names": publish_names,
             # Occurrences left in on purpose (opt-in), per source: publish names those files
@@ -929,15 +1155,42 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
             "left_in": {fr.source: fr.left_in for fr in results if fr.left_in and fr.source in manifest},
             # names.txt as this run left it: publish refuses if it has changed since.
             "names_sha256": names.file_hash(names_path), "build": build(),
-        }, indent=1), encoding="utf-8")
+            # Per source file: hashes, where the text is redacted and where it shows a value on
+            # purpose (offsets), the files written for it. No values. See ledger.py.
+            "sources": {s: rec for s, rec in sources.items() if s in manifest},
+        }), encoding="utf-8")
+    # The files the user cleared, counted against this run. Nothing is listed as open to read
+    # until a check has looked at this output (a full run's own check does, next).
+    try:
+        ledger.write_public(private, out_dir, None)
+    except OSError:
+        log.exception("could not write the list of cleared outputs (it was emptied before the outputs changed)")
 
     blocked = netguard.attempts()
     for a in blocked:
         log.error("network attempt blocked: module=%s via=%s call=%s target=%s", a["module"], a["via"], a["call"], a["target"])
     summary = _summary(profile, results, skipped, registry, blocked)
     summary["redactions"]["other_copies"] = known_copies
+    summary["redactions"]["misspellings"] = _misspellings(results)
+    timing["total"] = time.perf_counter() - started
+    summary["timing"] = {k: round(v, 2) for k, v in timing.items()}
     summary["stale_outputs_not_removed"] = stale_left
     summary["copies"] = _copies_summary(results, make_copies)
+    # Against the last run: sources that are new or whose bytes changed, and the unchanged
+    # ones, kept as they were (neither the output nor the copy written again) or written
+    # again. And the texts (file and folder names included) the model ran over, against those
+    # whose model pass came from the cache. Counts only.
+    summary["reuse"] = {
+        "files": sum(len(v) for v in reuse.values()), "new": len(reuse["new"]), "changed": len(reuse["changed"]),
+        "unchanged": len(reuse["kept"]) + len(reuse["rewritten"]),
+        "kept": len(reuse["kept"]), "rewritten": len(reuse["rewritten"]),
+        "model_passes_run": engine.model_runs, "model_passes_reused": engine.model_reused,
+        "cache": use_cache,
+    }
+    # The review sheet's "Possible misses", as counts of values. Focused review: how many are
+    # new and worth reading, and how many are folded away (review.miss_groups).
+    misses_seen = ledger.load(private).misses_seen if focused else set()
+    summary["possible_miss_values"] = review.miss_counts(results, misses_seen, focused)
     summary["names_txt"] = {
         "entries": len(names_file.entries), "suggestions_added": suggested,
         # Opt-in runs: values left in because their line is commented out, and listed values
@@ -963,6 +1216,7 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
             "distinct": summary["redactions"]["distinct_values"], "misses": summary["possible_misses"],
             "blocked": len(blocked),
         },
+        focused=focused, misses_seen=misses_seen,
     )
     log.info("run finished: %s", json.dumps(summary["files"]))
     return RunResult(
@@ -972,8 +1226,175 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
         blocked=[{"module": a["module"], "call": a["call"]} for a in blocked],
         names_suggested=suggested, names_suggest_failed=suggest_failed,
         opt_in=opt_in, legacy_names=legacy_names, left_in=left_in, pending=len(pending),
-        client_seeded=client_seeded, copies=make_copies,
+        client_seeded=client_seeded, copies=make_copies, reuse={k: set(v) for k, v in reuse.items()},
     )
+
+
+# ── The manifest's "sources" records (ledger.py: cleared files) ─────────────
+
+
+def _left_in_matchers(registry: Registry, left_in: set[str]) -> list[tuple[str, re.Pattern]]:
+    """One pattern per spelling the key holds for a placeholder this run leaves in (opt-in:
+    its names.txt line is commented out and the user has saved the file). ``check`` finds a
+    value left in the same way. A name the run used to redact through its names.txt line is
+    found by no detector once the line is commented out, so the kept spans alone
+    (``_apply_opt_in``) would not cover every place it shows again.
+
+    Each pattern comes with its longest word, case folded ("" for a number matched on its
+    digits; ``patterns.longest_word``): a text that doesn't hold the word is not searched."""
+    out = []
+    for ph in sorted(left_in):
+        cat = registry.category.get(ph, "")
+        for value in sorted({v.strip() for v in [registry.primary.get(ph) or "", *registry.rows.get(ph, {})]}):
+            rx = patterns.known_value_regex(value, cat) if value else None
+            if rx is not None:
+                out.append((patterns.longest_word(value, cat), rx))
+    return out
+
+
+def _left_in_intervals(a, matchers: list[tuple[str, re.Pattern]]) -> list[list[int]]:
+    """Where this text shows a value on purpose: a value this run left in (opt-in), a
+    keep-list term (names.txt "=> KEEP" lines are on the keep list), and a detection a
+    keep-list term saved. Offsets only."""
+    from redact_local import ledger
+
+    out = [(k.start, k.end) for k in a.kept if k.reason == LEFT_IN or k.reason.startswith("keep list")]
+    out += [(h[0], h[1]) for h in a.keep_hits]
+    low = patterns.fold(a.text) if matchers else ""
+    out += [m.span() for word, rx in matchers if word in low for m in rx.finditer(a.text)]
+    return ledger.merge(out)
+
+
+def _decision(fr: FileResult, profile_name: str) -> str:
+    """The profile, the text (file and folder names too) and every redaction's place and
+    placeholder, as one hash: what a later run compares to tell that it decided the same for
+    this file."""
+    decision = hashlib.sha256(profile_name.encode("utf-8"))
+    for a in _analyses(fr):
+        decision.update(b"\0" + hashlib.sha256(a.text.encode("utf-8")).digest())
+        for s in a.spans:
+            decision.update(f"{s.start},{s.end},{s.placeholder};".encode("utf-8"))
+    return decision.hexdigest()[:32]
+
+
+def _copy_settings(fingerprint: str, trust, ordinary: set[str]) -> str:
+    """What a redacted copy depends on besides the file and the run's decisions for it, as
+    one hash: ``copies.COPY_SCHEMA``, how files are read (the OCR layout the boxes come
+    from), how far a scanned page is trusted, and the ordinary-word list the copy's matcher
+    uses."""
+    h = hashlib.sha256(json.dumps(["copy schema", copies.COPY_SCHEMA, fingerprint, repr(float(trust.min_ocr_confidence)),
+                                   repr(float(trust.max_unread_ink))]).encode("utf-8"))
+    for word in sorted(ordinary):
+        h.update(b"\0" + word.encode("utf-8", "surrogatepass"))
+    return h.hexdigest()
+
+
+def _copy_basis(fr: FileResult, decision: str, settings: str) -> str:
+    """Everything ``copies.make_copy`` makes a file's copy from, as one hash: the original's
+    bytes, the decisions (text, places, placeholders), each redaction's category (the copy's
+    matcher treats numbers by their digits) and the run's settings (``_copy_settings``). A
+    copy made from the same basis is the same copy, so a later run keeps it."""
+    cats = ",".join(s.category for s in fr.analysis.spans)
+    return hashlib.sha256(f"{settings}\0{fr.sha256}\0{decision}\0{cats}".encode("utf-8")).hexdigest()[:32]
+
+
+_COPY_COUNTS = ("replaced", "boxes", "pictures", "pictures_boxed", "metadata", "residue")
+
+
+def _copy_record(copy) -> dict | None:
+    """A copy's result as the manifest keeps it: its status, the reason (fixed wording, no
+    document text) and counts."""
+    if copy is None:
+        return None
+    return {"status": copy.status, "reason": copy.reason, "withheld_kind": copy.withheld_kind,
+            **{k: getattr(copy, k) for k in _COPY_COUNTS}}
+
+
+def _stored_copy(data):
+    """The ``copies.CopyResult`` a manifest record holds, or None when there is none a later
+    run may reuse. Reused: a copy that was written, and one that was withheld for what the
+    file itself shows (low OCR confidence, ink OCR didn't read, a value still readable after
+    boxing): the same file and decisions give the same verdict. Always tried again: a copy
+    that failed, one that was not made (the file may have been locked), and one withheld
+    because it couldn't be read back."""
+    try:
+        status, kind = str(data["status"]), str(data.get("withheld_kind", ""))
+        counts = {k: int(data.get(k, 0)) for k in _COPY_COUNTS}
+        settled = kind in ("low-confidence", "unread-ink") or (kind == "readable" and counts["residue"] > 0)
+        if status != "written" and not (status == "withheld" and settled):
+            return None
+        return copies.CopyResult(None, status, str(data.get("reason", "")), withheld_kind=kind, **counts)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _copy_hashes(path: Path, fingerprint: str) -> tuple[str, str]:
+    """(SHA-256 of a copy's bytes, its key in the read-back cache), or ("", "") if it can't be
+    read. The key is the one ``_extract_cached`` files a reading under, so a copy that is
+    kept keeps its cached reading for ``check``."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return "", ""
+    return hashlib.sha256(data).hexdigest(), hashlib.sha256(fingerprint.encode() + data).hexdigest()
+
+
+def _text_bytes(text: str) -> bytes:
+    """The bytes ``Path.write_text(text, encoding="utf-8")`` writes on this system (line ends
+    as the platform writes them), so an output can be compared with a file before it is
+    written."""
+    buf = io.BytesIO()
+    wrapper = io.TextIOWrapper(buf, encoding="utf-8")
+    wrapper.write(text)
+    wrapper.flush()
+    data = buf.getvalue()
+    wrapper.detach()
+    return data
+
+
+def _source_record(fr: FileResult, decision: str, matchers: list[tuple[str, re.Pattern]], output_sha256: str,
+                   copy_sha256: str, copy_basis: str) -> dict:
+    """What the manifest keeps about one source file: hashes, offsets and counts, no values.
+    ``ledger.state_of`` compares it with the record ``clear`` took of the file; the next run
+    compares it with what it decides, to keep the output and the copy it would make again."""
+    from redact_local import ledger
+
+    return {
+        "sha256": fr.sha256,
+        "text_sha256": ledger.text_hash(fr.analysis.text),
+        "name_sha256": ledger.text_hash("\0".join(a.text for a in fr.name_analyses)),
+        # Where the text is redacted, and where it shows a value on purpose.
+        "covered": ledger.merge((s.start, s.end) for s in fr.analysis.spans),
+        "name_covered": [ledger.merge((s.start, s.end) for s in a.spans) for a in fr.name_analyses],
+        "left_in": _left_in_intervals(fr.analysis, matchers),
+        "name_left_in": [_left_in_intervals(a, matchers) for a in fr.name_analyses],
+        # The profile, the text and every redaction's place and placeholder: what a later run
+        # compares to tell that it decided the same for this file.
+        "decision": decision,
+        "output": fr.output, "output_sha256": output_sha256,
+        "copy_sha256": copy_sha256,
+        # The copy's result (status, fixed-wording reason, counts) and what it was made from
+        # (_copy_basis): a later run that would make the same copy keeps this one.
+        "copy": _copy_record(fr.copy), "copy_basis": copy_basis,
+        "miss_keys": sorted({ledger.miss_key(m[2]) for a in _analyses(fr) for m in a.misses}),
+    }
+
+
+def _misspellings(results: list[FileResult]) -> dict:
+    """Listed names redacted as misspellings (OCR misreadings, and a misspelling right beside
+    a listed name), and how many of them are in typed text, not OCR'd. Counts only."""
+    from redact_local.detect import MISSPELLINGS, ocr_ranges
+
+    total = typed = 0
+    for fr in results:
+        for a in _analyses(fr):
+            found = [s for s in a.spans if s.detector in MISSPELLINGS]
+            if not found:
+                continue
+            ocr = ocr_ranges(a.text)
+            total += len(found)
+            typed += sum(1 for s in found if not any(o0 <= s.start < o1 for o0, o1 in ocr))
+    return {"total": total, "typed_text": typed}
 
 
 def _publish_parts(fr: FileResult, rendered: list[str]) -> list[str]:

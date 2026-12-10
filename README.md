@@ -77,20 +77,21 @@ There is one list to edit, `names.txt`, and one command to repeat, `run`.
 
 1. **Run** (or ask Claude to, via the skill):
    ```
-   redact-local run "C:\path	o\matter"
+   redact-local run "C:\path\to\matter"
    ```
    It prints counts and paths, nothing else. Besides the text output it writes a redacted
    copy of each Word file, PDF and image in its own format to the private
    `<matter>\_redact\copies\` (see [Redacted copies](#redacted-copies-in-the-original-format)).
-   Every value it found goes into `<matter>\_redact
-ames.txt`: **people commented out,
+   Every value it found goes into `<matter>\_redact\names.txt`: **people commented out,
    identifiers (numbers, addresses, emails, dates of birth) not**. Until you save the
    file, all of it is redacted (see [Opt-in: you choose what is redacted](#opt-in-you-choose-what-is-redacted)).
    Then the run **checks its own output** (see [Check before reading](#check-before-reading)):
    anything it left in that looks like a name or an identifier (an OCR spelling of a
    listed address, a surname beside `[PERSON-3]`, a date of birth OCR ran into its label)
    is written into `names.txt` too, **uncommented**, and the output is written again.
-   OCR is cached in `_redact\cache\`, so the second pass, and every rerun, is quick.
+   OCR and what the model found are cached in `_redact\cache\`, and an output or copy that
+   would come out the same is kept, so the second pass, and every rerun, is quick (see
+   [Reruns](#reruns-only-what-changed-is-done-again)).
    ID-card pages (a driver's licence, a passport) are blanked whole.
 2. **Edit `names.txt` and save.** Uncomment each person to redact (a role is optional:
    `=> CLIENT`). Put `# ` in front of any value to leave it in. Add what the run missed,
@@ -102,7 +103,11 @@ ames.txt`: **people commented out,
    edit `names.txt`. The keep lists still work for harmless words that keep getting
    redacted: `config\keep.txt` (all matters), `config\keep.local.txt` (all matters, never
    committed) or `<matter>\_redact\keep.txt` (this matter).
-4. **Tell Claude you've reviewed it.** Claude then reads `<matter>\redacted\`.
+4. **Tell Claude you've reviewed it**, or run `redact-local clear "C:\path\to\matter"`
+   yourself. Clearing records the files you reviewed, so a later run (a new document, a new
+   name) asks you only about what is new (see
+   [Cleared files](#cleared-files-scan-a-document-once)). Claude then reads the cleared
+   files in `<matter>\redacted\`.
 5. **Claude drafts using the placeholders** (`[CLIENT]`, `[PERSON-2]`...), then you (or
    Claude) run `restore` to get the real-name version, which Claude doesn't open:
    ```
@@ -130,11 +135,12 @@ For a matter folder `X`:
 | `X\_redact\manifest.json`, `run.log` | bookkeeping; the log can hold file names and tracebacks | you |
 | `X\_redact\check.txt`, `check.json` | what `check` found, with the text (`adopt` reads the json) | you, and `adopt` |
 | `X\_redact\check-ok.json` | findings you marked reviewed (`check --ok`), as hashes | the tool |
-| `X\_redact\cache\` | the text each source file gave (OCR included), so a rerun doesn't read it again. Holds original text; a file that changed, or a new version of the tool, is read again | the tool |
+| `X\_redact\cleared.json` | the files you cleared (`clear`), by their original names: hashes, text offsets and times, no text | the tool |
+| `X\_redact\cache\` | the text each source file gave (OCR included), so a rerun doesn't read it again, and in `cache\copies\` the text each redacted copy gave when it was read back. Holds original text; a file that changed is read again, and so is every file when the way files are read changes (`EXTRACT_SCHEMA` in `extract.py`, or another OCR model). A new version of the tool alone doesn't. In `cache\model\`: what the model found in each text, as positions and labels (no words), so a rerun doesn't run the model over it again | the tool |
 | `X\_redact\court\` | court copies of original documents made by `exhibit` (names stay) | you |
 | `X\_redact\restored\` | restored copies of drafts that sat in the output folder | you |
 | `X\_redact\copies\` | a redacted copy of each Word file, PDF and image in its own format. They leave the matter only through `publish` | you |
-| `X\redacted\` | one `.txt` per source file, plus `_summary.json` (counts only). Text only | Claude, after you've reviewed |
+| `X\redacted\` | one `.txt` per source file, plus `_summary.json` (counts only) and `_cleared.json` (the outputs you have cleared that have nothing open, by their redacted names, and how many files wait). Text only | Claude, after you've reviewed: the files `_cleared.json` lists |
 | `X\_drafts\` | optional: drafts written with placeholders, and the restored copies made from them. A run never reads this folder as input | Claude (the drafts); you (the `- restored` and `- court copy` files) |
 | `X\_public\` | optional: documents already on the public record (filed pleadings, recorded instruments, published notices). You put them there. A run never reads this folder as input and nothing in it is redacted | you and Claude, as they are |
 
@@ -384,7 +390,12 @@ photographed forms defeat exact matching:
 - A `names.txt` name the OCR misspelled is matched: one edit away (two for names of 7+
   letters; names of 5 letters or fewer must keep their first letter), including words the
   OCR ran together ("QuentinExampel") or split ("Exam ple"). Ordinary English words never
-  match, so "Grand" is never a misreading of "Grant".
+  match, so "Grand" is never a misreading of "Grant"; two ordinary words side by side count
+  as a split name only when joined they are the name exactly and the first has a capital.
+- Anywhere, typed text included, the word right before or after a `names.txt` name match
+  (same line, capitalized, not an ordinary word) is matched the same way against the listed
+  names, whole words only: "Jane Exampel" is redacted as Jane Example. The run prints
+  `Misspellings of listed names redacted: N (M in typed text)`.
 - Anywhere, a multi-word `names.txt` name run into the next word ("ToJaneExample") is
   matched at the lowercase-to-capital break.
 - Anywhere, a one-word `names.txt` name (a first name or surname alone, three letters or
@@ -575,7 +586,11 @@ It refuses (exit 1) when what it would copy isn't what you reviewed and checked:
   reviewed: edit its names.txt line and rerun (put `# ` in front to leave it in), or, for
   a finding with no line, once you've read it in `check.txt` and it is fine, mark it with
   `check --ok <id>` (see [Check before reading](#check-before-reading)). names.txt
-  problems don't hold it up;
+  problems don't hold it up, and in a focused review neither do findings graded "probably
+  nothing" (see [Focused review](#focused-review-the-graded-check)). Nor does a finding in
+  a file you cleared that was there when you cleared it (see
+  [Cleared files](#cleared-files-scan-a-document-once)); publish itself copies every file,
+  cleared or not;
 - the last check couldn't read a redacted copy back;
 - the last run couldn't remove an earlier output, or blocked a network attempt;
 - the destination is inside the matter (the next run would read the copies as input).
@@ -619,6 +634,21 @@ on `strict`** even though it's public record: never run voter files through `cli
 
   The run prints the count in each group, and `_summary.json` has them under
   `possible_misses_by_level`.
+
+  In a **focused** review (the profile's `review` setting; `client` is focused) the list
+  is cut down to what is new. Listed open, under **New and worth reading**: values that
+  were in no file when you cleared it and that are Likely or a long number. Folded away,
+  each with its count, one click to open: **Worth a look**, **Probably ordinary words**,
+  and **Seen before** (every value that was a possible miss in a file when you cleared it
+  with `redact-local clear`, wherever it turns up now). The run prints one line:
+  `Possible misses: 4,120 values on the sheet; 17 new and worth reading`, and
+  `_summary.json` has the counts under `possible_miss_values`. A focused review also
+  grades two things lower: a header or name-field line counts only with a colon after its
+  label (`To: ...`, not a sentence that starts "To ..."), or as a labelled field on an
+  OCR'd form; and a "proper noun" made only of ordinary words (a capitalized heading) is
+  probably ordinary. `strict` and `court-records` are full reviews: every value under its
+  level, graded as before, whatever has been cleared. `run --full-review` does the same
+  for one run.
 - **Redacted**: every distinct value with placeholder, category, count, detector and files.
 - **Kept**: values a detector flagged but a keep list, citation or title rule kept.
 - Keep-list terms found, and orgs/places/dates kept by policy (collapsed).
@@ -632,8 +662,12 @@ redact-local check "C:\path\to\matter"
 ```
 
 Every `run` runs it on its own output when it is done (`check_after_run` in `profiles.toml`;
-`run --no-check` skips it, and a run on a single file or subfolder doesn't check), so you
-rarely need to type it. What a run's check finds goes into `names.txt` (see below), and the
+`run --no-check` skips it), so you rarely need to type it. A run on a single file or
+subfolder is checked too, and its check looks at the whole matter's output: the findings,
+the reviewed marks and `_cleared.json` describe every output file, so a check of one part
+would leave them wrong about the rest. If that run's check adds lines to `names.txt`, only
+the file or subfolder you ran is written again; run the whole matter to apply them
+everywhere (the console says so). What a run's check finds goes into `names.txt` (see below), and the
 output is written again. Run `check` on its own after editing the output by hand, or to
 see the findings again without writing anything. It reads
 the output, `key.csv` and `names.txt` (the tool reads them; nothing is printed). The redacted
@@ -661,6 +695,196 @@ line, uncommented, under a `# FOUND BY CHECK` heading, so it is redacted. If one
 fine as it is, put `# ` in front of its line and save: it is then left in on purpose and
 not reported again. That replaces `check --ok` for anything that has a line. The run
 prints the names.txt line numbers it added to, never the values.
+
+### Focused review: the graded check
+
+`review` in `profiles.toml` sets how much of this you are asked to read. `client` uses
+`"focused"`; `strict` and `court-records` use `"full"`, which is also the default.
+
+- **`full`**: every finding is open. Exit code 5, `publish` and the run's own names.txt
+  fixes act on all of them. Nothing is graded and nothing is left out.
+- **`focused`**: each finding gets a grade, and `check.txt` has two parts.
+  - **NEEDS YOUR EYE**, in full: known values, words of a known name, identifier shapes,
+    and a capitalized word beside a person's placeholder that no rule explains. These are
+    the open findings: exit code 5 and `publish` wait on them, and a run writes them into
+    names.txt.
+  - **PROBABLY NOTHING**, one line each with the rule that put it there. Only a word beside
+    a placeholder can land here: a month or weekday; ordinary or keep-list words run
+    together (with a capital inside, or a keep-list word among them); one letter off an
+    ordinary word of six letters or more; three to five letters that start an ordinary
+    word ("Misc"); or a single word found only in OCR'd text. `publish` doesn't wait on
+    these and a run doesn't write them into names.txt. Read the list now and then: a real
+    name can look like any of these, and if one is there, add it to names.txt or `adopt` it.
+  - Not findings at all in a focused review: a contraction or possessive of an ordinary
+    word after a placeholder (`[CLIENT], I'm`), ordinary and calendar words joined by
+    hyphens (`October-November [CLIENT]`), a "known value" made only of ordinary words where
+    it isn't capitalized, and the second report of one place (a known value that is also the
+    word beside a placeholder).
+
+Two things always need your eye, whatever else they look like: a word **close to a listed
+name** (the same test the run uses for OCR misreadings), and any word beside the
+placeholder of **a person listed by one name only**, since it may be the other half of the
+name. The console gives those names.txt line numbers; add the full name to quiet them.
+
+`check --full-review` and `run --full-review` use `full` for that one command. Nothing on
+the command line narrows a review. Detection doesn't depend on the setting: it changes
+what you are asked to read, not what a run redacts. In any review, a run never writes a
+person line made only of ordinary words, a contraction, words run together or fewer than
+three letters; such a finding stays open for you. `check.json` records each finding's
+`grade` and `why`, and `redact-local.json` (publish) counts the findings that were graded
+"probably nothing".
+
+The run also prints where its time went, summed over its rounds:
+`Time: 2m10s (read 0m06s, detect 1m20s, copies 0m30s, copies read back 0m00s, check 0m14s; 1 round)`.
+The parts don't add up to the total: loading the model and writing files are not itemized.
+Each redacted copy is read back once per pass: the run caches what it read in
+`_redact\cache\copies\` (by the copy's bytes) and its check reuses that, so a scanned page
+isn't OCR'd a second time. A pass that writes a copy again reads it again unless the new
+file is byte-for-byte the same, which image copies are and Word and PDF copies usually aren't.
+
+### Reruns: only what changed is done again
+
+A rerun does the slow work only for what changed, and prints what it did:
+`Files: 96 (3 new, 1 changed, 92 unchanged: 90 kept as they were, 2 rewritten)`.
+
+- **Reading** (OCR included) is cached per file, as before.
+- **The model** (spaCy and Presidio: the slow part of detection) runs once per text. What
+  it found is kept in `_redact\cache\model\`, keyed by the text, the model and library
+  versions, the score threshold, the keep list, the common-words list and `DETECT_SCHEMA`
+  (a number in `detect.py`, raised on purpose when the model pass changes).
+  **`names.txt` is not part of that key.** Everything that reads `names.txt` runs on every
+  text on every run: the name and `VALUE:` matchers, the misspelling passes, the pattern
+  detectors, the keep-list and citation rules, the opt-in decisions and the copies of
+  known identifiers. So a name you add reaches every file on the next run, cleared files
+  included, without the model running again. (A `=> KEEP` line joins the keep list, so
+  adding one runs the model again.)
+- **Outputs and copies.** An unchanged file for which the run decides the same (the same
+  text, the same redactions in the same places with the same placeholders) keeps its text
+  output if the file on disk is byte for byte what the run would write, and keeps its
+  redacted copy if the copy would be made from the same things and still has the hash the
+  last run recorded. A kept copy is not made again and not read back again; its counts
+  come from the manifest. A copy that was withheld for what the file shows (low OCR
+  confidence, unread ink, a value still readable) is not tried again either while the
+  file and the decisions are the same. Anything else is removed and written again, as
+  before: the outputs of files that are gone or changed, and of files where a `names.txt`
+  edit, a keep-list change or another profile changed a decision. An output or copy
+  someone edited is written again. A copy that failed, or was not made, is always tried
+  again.
+
+`run --no-cache` does all of it again: reads every file, runs the model over every text,
+writes every output and makes every copy. **What is redacted is the same either way**; the
+suite runs the same matter both ways and compares the outputs, the key and the manifest.
+The caches are pruned after a whole-matter run and can be deleted at any time.
+
+What could go stale: a change to the tool that makes the model pass or the copies come out
+differently needs its number raised (`DETECT_SCHEMA`, `COPY_SCHEMA` in `copies.py`), as
+`EXTRACT_SCHEMA` does for reading. That is a practice, not something the tool enforces: a
+test pins the model pass's source to `DETECT_SCHEMA`, so a change there fails the suite
+until someone looks, but only if the suite is run; `COPY_SCHEMA` has no pin. Library
+upgrades that the cache key doesn't name (it names Presidio, spaCy, the model, phonenumbers
+and tldextract) are not noticed either. `check` still searches every copy's text, kept or
+not (from the cached reading while the copy's bytes are the same). When in doubt,
+`run --no-cache`.
+
+### Cleared files: scan a document once
+
+```
+redact-local clear "C:\path\to\matter"
+redact-local clear "C:\path\to\matter" "emails" --as-is
+redact-local status "C:\path\to\matter"
+```
+
+Once you have reviewed a file, clear it. From then on a run or a check asks you only about
+what is new: a new document, a file that changed, a finding the file didn't have before.
+Adding one document to a matter of 60 leaves the other 59 as they were.
+
+`clear` is always your act, in every profile: nothing clears a file by itself, and until
+you clear, `check` behaves exactly as it did. Run it after `check` (a full `run` ends with
+one), on the same output: it refuses if anything was rerun or edited since, as `check --ok`
+does, so what you clear is what that check looked at.
+
+- `clear <matter>` clears every waiting file that has no open finding ("needs your eye",
+  or any finding in a full review).
+- `clear <matter> --as-is` also clears the files that do have open findings: you have read
+  them in `check.txt` and they are fine as they are. Those findings are then not shown
+  again for those files, and `publish` no longer waits on them.
+- A file or subfolder of the originals after the matter folder clears only that.
+- A file whose output you edited by hand after the run is not cleared: the next run would
+  write it again without your edit. To take something out for good, put it in names.txt
+  and rerun.
+
+It prints counts only:
+`Cleared: 12 files (58 cleared in all). Still waiting: 2 files with 3 findings that need your eye.`
+
+**What re-opens a cleared file.** Every run, check and status judges each cleared file
+again:
+
+- **changed on disk**: the original's bytes are not the ones you cleared;
+- **read differently**: the same bytes now yield different text (the way files are read
+  changed: `EXTRACT_SCHEMA` in `extract.py`, or another OCR model);
+- **less redacted**: some place that was redacted when you cleared the file no longer is,
+  for instance because a names.txt line was deleted.
+
+More redaction never re-opens a file: a name added later is redacted in the cleared files
+too, and they stay cleared. **A value you decide to leave in doesn't re-open the files it is
+in either**: a line you comment out in names.txt (opt-in), a line you mark `=> KEEP`, a term
+you put on a keep list. You made that decision about the value, not file by file; the run
+says how many cleared files now show such values
+(`Left in on purpose since they were cleared: 3 cleared files now show a value ...`).
+Where the tool can't tell that a place shows again because of such a decision, the file
+re-opens. Two cases of that today: a `VALUE:` line you comment out (delete or comment, the
+files it was in re-open), and a listed name the run redacted as a split OCR misreading.
+The test goes by the value's text, as `check` does for a value left in. So one case errs
+the other way: if two people share a spelling ("Robert"), you leave one in, and the other's
+redaction is lost for another reason (their line was deleted), the place where the second
+name shows again reads as the value you left in, and that file stays cleared.
+
+**What you see afterwards.** `check` and `run` print where the files stand, and the check
+lists only what you haven't seen:
+
+```
+Files: 58 cleared (not listed), 2 new, 1 reopened (1 changed on disk, 0 less redacted, 0 read differently)
+Needs your eye: 1 finding in 1 file
+```
+
+(In a full review the check prints `Possible personal data: 1 open, ...` in place of the
+second line; `status` prints both lines in any review.)
+
+In a cleared file, a finding that was there when you cleared it is counted, not listed, and
+nothing waits on it. A finding the file didn't have then is shown and graded like any
+other (a new name's neighbour, a value another document added to the key). A word beside a
+placeholder is remembered without the placeholder, so giving a person a role later brings
+nothing back. `check --all` lists everything. `check.json` records, per finding, `open` and
+`seen_places`.
+
+`status <matter>` prints the same two lines from what the last run and check recorded. It
+reads no document and loads no model.
+
+**What Claude may read.** `redacted\_cleared.json` lists the outputs that are cleared and
+have nothing open, by their redacted names, with a count of the files that wait. While
+that count is above zero Claude opens only the listed files and doesn't list or search the
+folder (the skill's rule 4), so you can keep working on the cleared part of a matter while
+new documents wait for you. After a run the list is empty until a check has looked at the
+new output.
+
+**Stable text.** A cleared file is cleared on the text it yielded. The extraction cache
+used to be dropped with every new version of the tool, so an upgrade re-read every scan
+and could hand you different OCR text. It is now keyed by `EXTRACT_SCHEMA`, a number in
+`extract.py` that is raised on purpose when a change makes files yield different text, and
+by the OCR models (the `rapidocr-onnxruntime` version and the Cyrillic model). Raising it
+makes every matter read its files again once, and re-opens cleared files whose text came
+out differently. Schema 1 is the text 0.4.0 yields, so cache entries written by 0.4.0 are
+taken over as they are instead of being read again.
+
+The files: `_redact\manifest.json` gains a `sources` map (per source file: SHA-256 of the
+original and of its text, the redacted intervals as text offsets, the intervals that show
+a value on purpose, a hash of the run's decisions, hashes of the output and the copy, the
+copy's result as counts with a hash of what it was made from, and short hashes of the
+possible misses). `_redact\cleared.json` holds what `clear` recorded:
+the same hashes and intervals, the keys of the findings each file had, when, and the
+build. Neither adds a value from a document: both are keyed by the originals' file names,
+as the manifest always was, and hold hashes, offsets and counts. They stay private like the
+rest of `_redact\`: a short hash of a single word can be guessed back by trying words.
 
 ### Local AI review (off by default)
 
@@ -704,7 +928,8 @@ Ordinary English words, keep-list terms and KEEP lines, form labels and citation
 skipped. The console prints finding ids, placeholders, names.txt line numbers and counts;
 the text, file and line of each finding are in `_redact\check.txt`, for you. Exit code 5
 means something is open: a finding of the first five kinds that is neither fixed nor
-marked reviewed, a names.txt problem, or a copy it couldn't read back. Nothing found lowers
+marked reviewed (in a focused review, one graded "needs your eye"), a names.txt problem, or
+a copy it couldn't read back. Nothing found lowers
 the risk; it doesn't prove the output clean.
 
 ```
@@ -917,7 +1142,7 @@ placeholder stability across files and reruns, redacted file names, OCR on a ren
 Cyrillic OCR and Cyrillic names (the OCR tests skip when the model isn't installed),
 PDF text layer and scanned-page fallback, files attached to PDFs (portfolios, paperclips,
 nesting, unreadable attachments), EML and DOCX, restore round trips (text and DOCX) and
-court copies, check / where / adopt, the run's own check writing its findings into names.txt, the OCR cache, ID-card and listed pages blanked whole, exhibits (text-layer PDF, scanned PDF, image), redacted
+court copies, check / where / adopt, the run's own check writing its findings into names.txt, the graded check (one case per noise shape, focused and full review), cleared files (what stays cleared, what re-opens, what a check then hides and shows, `clear`, `status`, the list Claude may read), the OCR cache, its fingerprint and the copies' read-back cache, reruns (the model's cache, kept outputs and copies, call counts showing only what changed is done again, the same matter run with and without the caches and compared, a run on one file checking the matter), the review sheet's possible misses in a focused and a full review, ID-card and listed pages blanked whole, exhibits (text-layer PDF, scanned PDF, image), redacted
 copies (a Word file with the name split across runs and in the header, footer, footnote,
 comment, text box, tracked changes, a picture and the properties; a PDF with a text page, a
 screenshot, a scanned page, metadata, XMP, a bookmark and a link; an image), check reading
@@ -942,6 +1167,7 @@ src/redact_local/
   review.py       review.html
   restore.py      restore command (and --court)
   check.py        check command: what a run left in the output
+  ledger.py       clear and status commands: the files the user cleared, and what re-opens them
   autofix.py      a run's check findings written into names.txt
   exhibit.py      exhibit command: court copies of original documents
   publish.py      publish command: checked output copied out of the matter

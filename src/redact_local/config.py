@@ -18,6 +18,7 @@ ALL_CATEGORIES = {
     "IBAN", "IP", "ADDRESS", "DOB", "TICKET", "VIN", "PLATE", "LOCATION", "ORG", "DATE", "NRP",
 }
 NAME_VARIANTS = {"full", "last-first", "initial-last", "first", "last"}
+REVIEW_MODES = ("focused", "full")
 
 
 @dataclass
@@ -58,6 +59,11 @@ class Profile:
     local_ai: str = "off"
     local_ai_model: str = "qwen3.5:9b"
     local_ai_port: int = 11434
+    # How much of check's findings the user is asked to read: "full" (every finding is open,
+    # as before grading) or "focused" (findings graded "probably nothing" are listed in one
+    # line each and don't hold up exit code 5, publish or the run's own fixes). Detection is
+    # the same either way.
+    review: str = "full"
 
 
 def config_dir(override: str | os.PathLike | None = None) -> Path:
@@ -104,6 +110,10 @@ def load_profile(name: str, cfg: Path) -> Profile:
     if bad:
         raise UsageError(f"profiles.toml: unknown name_variants: {', '.join(sorted(bad))}.")
 
+    review = str(merged.get("review", "full")).lower()
+    if review not in REVIEW_MODES:
+        raise UsageError("profiles.toml: 'review' takes \"focused\" or \"full\".")
+
     return Profile(
         name=name,
         description=str(merged.get("description", "")),
@@ -128,6 +138,7 @@ def load_profile(name: str, cfg: Path) -> Profile:
         local_ai=str(merged.get("local_ai", "off")).lower(),
         local_ai_model=str(merged.get("local_ai_model", "qwen3.5:9b")),
         local_ai_port=int(merged.get("local_ai_port", 11434)),
+        review=review,
     )
 
 

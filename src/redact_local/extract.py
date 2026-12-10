@@ -63,7 +63,21 @@ MAX_ATTACHMENT_DEPTH = 3   # a portfolio inside a portfolio inside a portfolio
 MAX_ATTACHMENTS = 1000     # per file on disk, all levels: nested copies can multiply from a few KB
 SNIFF_MAX_BYTES = 64 * 2**20   # an attached file with no usable extension is only unpacked to check its type below this
 
-log = logging.getLogger("redact_local.extract")  # the pipeline sends this to the private run.log
+# The text a file yields, as a number. A cached extraction (_redact\cache\) is reused while
+# this number and the OCR models (ocr_models_id) are the same, whatever else in the tool
+# changes: a new version no longer reads every file again, and the text a cleared file was
+# cleared on stays the text it has (ledger.py).
+#
+# BUMP IT ON PURPOSE, in the same commit, whenever a change here, in textnorm.py or in
+# docxml.py makes any file yield different text: other characters, another order, a page
+# marker, an "[OCR]" label, a constant above that decides what is OCR'd. Every matter then
+# reads its files again once (OCR included) and every cleared file re-opens as "read
+# differently". Leave it alone for a change that yields the same text.
+#
+# 1: the text 0.4.0 yields.
+EXTRACT_SCHEMA = 1
+
+log =logging.getLogger("redact_local.extract")  # the pipeline sends this to the private run.log
 
 
 @dataclass
@@ -153,6 +167,26 @@ def models_dir() -> Path:
 def cyrillic_model_path() -> Path | None:
     p = models_dir() / CYRILLIC_MODEL
     return p if p.is_file() else None
+
+
+_RAPIDOCR_VERSION: str | None = None
+
+
+def ocr_models_id() -> str:
+    """What identifies the OCR models, for the extraction cache's fingerprint: the
+    rapidocr-onnxruntime version (its detection and recognition models ship inside the
+    package) and the Cyrillic model's file name, or "none" when it isn't installed. Read
+    from the package's metadata: nothing is imported."""
+    global _RAPIDOCR_VERSION
+    if _RAPIDOCR_VERSION is None:
+        from importlib import metadata
+
+        try:
+            _RAPIDOCR_VERSION = metadata.version("rapidocr-onnxruntime")
+        except metadata.PackageNotFoundError:
+            _RAPIDOCR_VERSION = "unknown"
+    cyr = cyrillic_model_path()
+    return f"rapidocr-onnxruntime {_RAPIDOCR_VERSION}; cyrillic {cyr.name if cyr else 'none'}"
 
 
 def _ocr_engine():

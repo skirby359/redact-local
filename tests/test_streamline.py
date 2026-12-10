@@ -153,6 +153,55 @@ def test_a_rerun_reuses_the_cached_extraction(tmp_path, monkeypatch):
     assert len(calls) == 2 and len(list((m / "_redact" / pipeline.CACHE).glob("*.pkl"))) == 1
 
 
+def test_a_copy_is_read_back_once_across_the_run_and_its_check(tmp_path, monkeypatch):
+    import docx
+    from conftest import render_png
+
+    from redact_local import check, extract
+
+    m = tmp_path / "Matter 039"
+    m.mkdir()
+    (m / "_redact").mkdir()
+    (m / "_redact" / "names.txt").write_text("Quentin Fakerton => CLIENT\n", encoding="utf-8")
+    d = docx.Document()
+    d.add_paragraph("Form for Quentin Fakerton about the lease.")
+    d.save(str(m / "form.docx"))
+    render_png(m / "shot.png", ["Hello", "Signed by Quentin Fakerton"])       # a picture: read by OCR
+    calls = []
+    real = extract.extract
+    monkeypatch.setattr(extract, "extract", lambda p: calls.append(p) or real(p))
+    result = run(m)
+    assert result.summary["copies"]["written"] == 2
+    copies_dir = m / "_redact" / pipeline.COPIES
+    copy_cache = m / "_redact" / pipeline.CACHE / pipeline.COPY_CACHE
+
+    def reads(folder):
+        return sorted(p.name for p in calls if p.parent == folder)
+
+    assert reads(m) == ["form.docx", "shot.png"] and reads(copies_dir) == ["form.docx", "shot.png"]
+    assert len(list(copy_cache.glob("*.pkl"))) == 2
+    # check reads the copies the run wrote from the run's reading: no second OCR.
+    res = check.run_check(m, CONFIG)
+    assert res.copies == 2 and res.copies_unreadable == 0
+    assert reads(copies_dir) == ["form.docx", "shot.png"]
+    assert set(result.summary["timing"]) == {"read", "detect", "copies", "copies_read_back", "total"}
+    assert set(res.timing) == {"check", "copies_read_back"}
+    # A copy that changed since is read again, and what it now holds is found.
+    changed = docx.Document(str(copies_dir / "form.docx"))
+    changed.add_paragraph("Signed: Quentin Fakerton")
+    changed.save(str(copies_dir / "form.docx"))
+    again = check.run_check(m, CONFIG)
+    assert reads(copies_dir) == ["form.docx", "form.docx", "shot.png"]
+    assert any(h.file.endswith("form.docx") for f in again.of("known") for h in f.hits)
+    # A whole-matter run drops the readings of copies it didn't write; --no-cache reads afresh.
+    (m / "shot.png").unlink()
+    run(m)
+    assert len(list(copy_cache.glob("*.pkl"))) == 1
+    before = len(calls)
+    run(m, use_cache=False)
+    assert len(calls) == before + 2                      # the original and its copy, both read again
+
+
 # ── check's findings go into names.txt ─────────────────────────────────────
 
 

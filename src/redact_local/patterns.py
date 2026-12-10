@@ -487,3 +487,27 @@ def known_value_regex(value: str, category: str, min_chars: int = 3) -> re.Patte
         # address on a form, glued to what stood beside it ("B1234NFAKERST"): look inside words.
         return re.compile(body, re.I)
     return re.compile(rf"(?<![^\W_]){body}(?![^\W_])", re.I)
+
+
+# İ and ı match "i" under re.IGNORECASE but don't casefold to it; ſ and the Kelvin sign are
+# here to say the same of "s" and "k" in one place (casefold handles those two already).
+_FOLD_EXTRA = str.maketrans({"İ": "i", "ı": "i", "ſ": "s", "K": "k"})
+
+
+def fold(text: str) -> str:
+    """``text`` with case taken out the way ``re.IGNORECASE`` ignores it: two strings a
+    case-insensitive pattern treats as the same fold to the same string (tests/test_reuse.py
+    checks that against Python's own table). For a cheap "can this text hold that word at
+    all" test before a regex is run over it. Lengths can change: not for offsets."""
+    return text.translate(_FOLD_EXTRA).casefold()
+
+
+def longest_word(value: str, category: str = "") -> str:
+    """The longest word of a known value, folded: a text whose ``fold`` doesn't hold it has
+    no match of ``known_value_regex(value, category)``, so the regex need not be run over it.
+    "" for a value matched on its digits (a phone, SSN or card number), which has no such
+    word: every text is searched."""
+    if category in DIGIT_CATEGORIES:
+        return ""
+    words = re.findall(r"[^\W_]+", value)
+    return fold(max(words, key=len)) if words else ""

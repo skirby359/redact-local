@@ -107,16 +107,86 @@ def test_possible_miss_levels():
     assert _miss_level(scan, *two, "proper noun not on any list", [], ocr) == "check"
 
 
+def test_possible_miss_levels_in_a_focused_review():
+    """Focused review (the profile's ``review``) grades two things differently. A full review
+    grades them as it always did, so the strict profile's sheet doesn't get quieter."""
+    from redact_local.detect import Span, _miss_level, ocr_ranges
+
+    ordinary = {"subject", "matter", "repair", "order", "will", "grant"}.__contains__
+    proper, plain = "proper noun not on any list", "not in the English word list"
+
+    def level(text, word, why=proper, spans=(), focused=True, ocr=None):
+        a = text.index(word)
+        return _miss_level(text, a, a + len(word), why, list(spans), ocr, focused=focused,
+                           ordinary=lambda w: ordinary(w.lower()))
+
+    # 1. A header or name-field line needs a colon after its label.
+    sentence = "To avoid a second visit, Zelphine asked Brakeworks for the Vqzpl part.\n"
+    for word in ("Zelphine", "Brakeworks", "Vqzpl"):
+        assert level(sentence, word) == "check" and level(sentence, word, focused=False) == "likely"
+    assert level("Customer complaints about Zelphine rose.\n", "Zelphine") == "check"
+    assert level("Signed copies went to Zelphine Qorvath.\n", "Zelphine Qorvath") == "check"
+    for line in ("From: Zorbleflax Kqw\n", "To : Zorbleflax Kqw\n", "> Cc: Zorbleflax Kqw\n", "attn: Zorbleflax Kqw\n",
+                 "Signed: Zorbleflax Kqw\n", "* Customer:Zorbleflax Kqw\n", "Reply-To: Zorbleflax Kqw\n"):
+        assert level(line, "Zorbleflax", plain) == "likely" and level(line, "Zorbleflax", plain, focused=False) == "likely"
+    # A field on an OCR'd form: the label in capitals, no colon, a few words. Only in OCR'd text.
+    scan = "--- page 1 ---\n[OCR]\nNAME Zelphine Qorvath\nTO THE ORDER OF Qorvath Brakeworks AND ALL OTHERS NAMED BELOW\n"
+    ocr = ocr_ranges(scan)
+    assert level(scan, "Zelphine Qorvath", ocr=ocr) == "likely"
+    assert level(scan, "Qorvath Brakeworks", ocr=ocr) == "check"                 # a sentence in capitals
+    assert level("NAME Zelphine Qorvath\n", "Zelphine Qorvath") == "check"       # typed text: needs the colon
+    assert level("Name Zelphine Qorvath\n", "Zelphine Qorvath", ocr=[(0, 22)]) == "check"   # not in capitals
+    # 2. A "proper noun" made only of ordinary words is probably ordinary.
+    heading = "The Subject Matter of the Repair Order was Quillby Repair.\n"
+    assert level(heading, "Subject Matter") == "low" and level(heading, "Subject Matter", focused=False) == "check"
+    assert level(heading, "Repair Order") == "low"
+    assert level(heading, "Quillby Repair") == "check"                           # one word is no ordinary word
+    assert level(heading, "Subject Matter", "kept: the model called it a place; check it isn't a person") == "check"
+    # Neither rule touches what stays likely: beside a redacted name, on a header line with a
+    # colon, after a closing.
+    text = "Will Grant met Quentin Fakerton Grant today.\nFrom: Will Grant\nBest,\nWill Grant\n"
+    q = text.index("Quentin Fakerton")
+    name = Span(q, q + len("Quentin Fakerton"), "NAME", "names.txt", "x", kind="name")
+    a = text.index("Grant today")
+    assert _miss_level(text, a, a + 5, proper, [name], focused=True, ordinary=lambda w: True) == "likely"
+    a = text.index("Will Grant\nBest")
+    assert _miss_level(text, a, a + 10, proper, [], focused=True, ordinary=lambda w: True) == "likely"
+    a = text.rindex("Will Grant")
+    assert _miss_level(text, a, a + 10, proper, [], focused=True, ordinary=lambda w: True) == "likely"
+    assert _miss_level(text, 0, 10, proper, [], focused=True, ordinary=lambda w: True) == "low"
+
+
+def test_the_profile_decides_how_possible_misses_are_graded(matter):
+    """client is a focused review; strict is a full one and grades as it always did."""
+    import json
+
+    from conftest import out_dir
+
+    (matter / "note.txt").write_text(
+        "To avoid a second visit, the Vqzpl kit, the Brshnlp seal and the Wbxx unit were ordered.\n", encoding="utf-8")
+
+    def levels(profile, **kw):
+        run(matter, profile, **kw)
+        return json.loads((out_dir(matter) / "_summary.json").read_text(encoding="utf-8"))["possible_misses_by_level"]
+
+    strict = levels("strict")
+    assert strict["likely"] >= 1 and levels("strict", use_cache=False) == strict
+    assert levels("client", full_review=True)["likely"] >= 1                    # run --full-review: as strict grades
+    assert levels("client")["likely"] == 0
+
+
 def test_summary_and_review_list_misses_by_level(matter):
     import json
 
     from conftest import LETTER, out_dir
 
     (matter / "letter.txt").write_text(LETTER + "\nBest,\nYlvarra Qzm\n", encoding="utf-8")
-    run(matter)
+    run(matter, "strict")                                      # a full review: every value under its level
     s = json.loads((out_dir(matter) / "_summary.json").read_text(encoding="utf-8"))
     levels = s["possible_misses_by_level"]
     assert set(levels) == {"likely", "check", "low"} and sum(levels.values()) == s["possible_misses"]
+    assert s["possible_miss_values"]["review"] == "full" and set(s["possible_miss_values"]) == {"review", "on_sheet"}
     review = (matter / "_redact" / "review.html").read_text(encoding="utf-8")
     section = review.split("<h2>Possible misses", 1)[1].split("<h2>", 1)[0]
     assert section.index("<h3>Likely") < section.index("<h3>Worth a look") < section.index("Probably ordinary words")
+    assert "New and worth reading" not in section and "Seen before" not in section

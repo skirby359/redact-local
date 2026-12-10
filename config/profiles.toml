@@ -119,6 +119,24 @@ local_ai = "off"
 local_ai_model = "qwen3.5:9b"
 local_ai_port = 11434
 
+# How much of check's findings you are asked to read.
+#   "full"     every finding of possible personal data is open: exit code 5, publish and the
+#              run's own fixes act on all of them.
+#   "focused"  check grades each finding. "Needs your eye" findings are open as above. A
+#              finding graded "probably nothing" (a contraction, a month, ordinary words OCR
+#              ran together, one garbled word in OCR text...) gets one line at the end of
+#              check.txt with the rule that put it there; it doesn't hold up publish and the
+#              run doesn't write it into names.txt.
+# The same setting lays out the review sheet's "Possible misses". "full": every value under
+# its level (likely, worth a look, probably ordinary words). "focused": listed open are only
+# the values that were in no file when you cleared it and that are likely or a long number;
+# the rest are folded away with counts. A focused review also grades a line that starts
+# "To ..." without a colon, and a capitalized run of ordinary words, lower.
+# Detection is the same in both: what a run redacts doesn't depend on this.
+# 'run --full-review' and 'check --full-review' use "full" for one command, whatever is set
+# here; nothing on the command line narrows it.
+review = "full"
+
 # Leave the case name inside a legal citation alone ("State v. Example,
 # 123 Wn.2d 456"). The reporter/statute part of a citation is always kept.
 protect_citation_names = false
@@ -139,11 +157,14 @@ official_titles = [
 description = "Default, opt-in. names.txt lists what the scan found; only the lines you uncomment are redacted."
 redact_possessive_names = true
 opt_in = true
+review = "focused"
 
 
 [profiles.strict]
 description = "Strict. Every detection not on a keep list is redacted, including names inside citations. Use for voter data."
 redact_possessive_names = true
+# Voter data: every check finding stays open. Don't set this to "focused".
+review = "full"
 
 
 [profiles.court-records]
@@ -152,6 +173,7 @@ keep_files = ["keep.txt", "keep-court-records.txt"]
 protect_citation_names = true
 protect_case_numbers = true
 keep_titled_officials = true
+review = "full"
 
 
 # What `restore --court` does with each category, for a draft you will file.

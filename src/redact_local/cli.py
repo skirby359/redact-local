@@ -1,9 +1,11 @@
 """Command line for redact-local.
 
-    redact-local run <path> [--profile client|strict|court-records] [--suggest-names] [--convert]
+    redact-local run <path> [--profile client|strict|court-records] [--suggest-names] [--convert] [--full-review]
     redact-local roles <folder> PERSON-4=OWNER PERSON-9=KEEP ...
     redact-local restore <draft> --matter <folder> [--court]
-    redact-local check <folder> [--ok F3 F7 ...] [--clear-ok]
+    redact-local check <folder> [--ok F3 F7 ...] [--clear-ok] [--full-review] [--all]
+    redact-local clear <folder> [file-or-subfolder] [--as-is]
+    redact-local status <folder>
     redact-local where <folder> PERSON-4 ...
     redact-local adopt <folder> F3 F7 ...
     redact-local exhibit <original.pdf|image> [--matter <folder>]
@@ -27,6 +29,7 @@ import contextlib  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
 import sys  # noqa: E402
+import time  # noqa: E402
 import traceback  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -74,6 +77,50 @@ def _plural(n: int, word: str, plural: str | None = None) -> str:
     return f"{n} {word if n == 1 else (plural or word + 's')}"
 
 
+def _clock(seconds: float) -> str:
+    """2m10s, 0m06s."""
+    whole = int(round(seconds))
+    return f"{whole // 60}m{whole % 60:02d}s"
+
+
+def _reuse_line(passes: list[dict]) -> str:
+    """"Files: 146 (2 new, 1 changed, 143 unchanged: 140 kept as they were, 3 rewritten)".
+
+    Against the run before this command: new and changed are what the first pass found; an
+    unchanged file counts as rewritten if any pass wrote its output or made its copy again
+    (a name the run's check added, a setting that changed), and as kept if none did.
+    ``passes``: each pass's ``RunResult.reuse``. Counts only: the sets hold source names."""
+    if not passes or not all(passes):
+        return ""
+    first, last = passes[0], passes[-1]
+    every = set().union(*last.values())
+    new, changed = first["new"] & every, first["changed"] & every
+    rewritten: set = set()
+    for i, p in enumerate(passes):
+        rewritten |= p["rewritten"]
+        if i:
+            rewritten |= p["new"] | p["changed"]      # it changed while the run was going
+    unchanged = every - new - changed
+    rewritten &= unchanged
+    return (f"Files: {len(every)} ({len(new)} new, {len(changed)} changed, {len(unchanged)} unchanged: "
+            f"{len(unchanged - rewritten)} kept as they were, {len(rewritten)} rewritten)")
+
+
+def _misses_line(s: dict) -> str:
+    """The run's line about possible misses, from its summary. A focused review (the
+    profile's ``review``) says how many values the sheet holds and how many of them it lists
+    open: not seen before, and likely or a long number (review.miss_groups). A full review
+    counts every occurrence by level, as it always did."""
+    mv = s.get("possible_miss_values") or {}
+    if mv.get("review") == "focused":
+        return (f"Possible misses: {mv['on_sheet']:,} {'value' if mv['on_sheet'] == 1 else 'values'} on the sheet; "
+                f"{mv['new_worth_reading']:,} new and worth reading")
+    lv = s.get("possible_misses_by_level") or {}
+    return (f"Possible misses to check: {s['possible_misses']}"
+            + (f" ({lv.get('likely', 0)} likely, {lv.get('check', 0)} worth a look, {lv.get('low', 0)} probably "
+               "ordinary words; the review sheet lists them in that order)" if s["possible_misses"] else ""))
+
+
 def _print_blocked(blocked: list[dict]) -> None:
     modules = sorted({b["module"] for b in blocked})
     print(f"NETWORK: blocked {_plural(len(blocked), 'connection attempt')} from: {', '.join(modules)}.")
@@ -95,13 +142,38 @@ def cmd_run(args) -> int:
     activated = 0
     if args.redact_identifiers:
         activated = names.activate_identifiers(private / "names.txt")
-    do_check = profile.check_after_run and not args.no_check and _single is None
+    # A run on one file or subfolder is checked too. Its check is of the whole matter's output:
+    # check.json, the reviewed marks and redacted\_cleared.json describe every output file, and
+    # check's fingerprint covers the whole output folder, so a check of part of it would leave
+    # all three saying something about files it never looked at. The other files' outputs are
+    # as their own runs left them, and a copy that didn't change is read from the cache.
+    do_check = profile.check_after_run and not args.no_check
     chk = fix = None
+    passes: list[dict] = []     # each pass's RunResult.reuse (source names: never printed)
+    # Seconds, summed over every round: what the run and its check report (summary["timing"],
+    # CheckResult.timing), and the wall clock for all of it.
+    spent = {"read": 0.0, "detect": 0.0, "copies": 0.0, "copies_read_back": 0.0, "check": 0.0}
+    rounds = 0
+    started = time.perf_counter()
     with _quiet(log_path):
         try:
             def once():
-                return pipeline.run(args.path, args.profile, args.config, suggest_names=args.suggest_names,
-                                    convert=args.convert, copies=not args.no_copies, use_cache=not args.no_cache)
+                nonlocal rounds
+                res = pipeline.run(args.path, args.profile, args.config, suggest_names=args.suggest_names,
+                                   convert=args.convert, copies=not args.no_copies, use_cache=not args.no_cache,
+                                   full_review=args.full_review)
+                rounds += 1
+                passes.append(res.reuse)
+                for k, v in (res.summary.get("timing") or {}).items():
+                    if k in spent:
+                        spent[k] += v
+                return res
+
+            def look():
+                res = check.run_check(result.matter, args.config, full_review=args.full_review)
+                for k, v in res.timing.items():
+                    spent[k] += v
+                return res
 
             result = once()
             if do_check and not result.blocked:
@@ -110,14 +182,14 @@ def cmd_run(args) -> int:
                 # A fix can bring up more (a word beside a new placeholder, a page the local AI
                 # reads for the first time), so repeat while it changes something, up to 3 rounds.
                 first = result
-                chk = check.run_check(result.matter, args.config)
+                chk = look()
                 for _round in range(3):
                     step = autofix.apply(result.matter, chk)
                     if not step.changed:
                         break
                     fix = step if fix is None else autofix.merge(fix, step)
                     result = once()
-                    chk = check.run_check(result.matter, args.config)
+                    chk = look()
                 # What the first pass did to names.txt is what the user needs to hear about.
                 result.names_created = first.names_created
                 result.names_suggested = first.names_suggested
@@ -127,12 +199,16 @@ def cmd_run(args) -> int:
         except BaseException:
             _log_traceback(log_path)
             raise
+    total = time.perf_counter() - started
 
     s = result.summary
     f, pg, r, k = s["files"], s["pages"], s["redactions"], s["kept"]
     types = ", ".join(f"{t} {n}" for t, n in f["by_type"].items()) or "none"
     print(f"redact-local {build()} | profile: {result.profile} | model: {result.model}")
     print(f"Files: {f['processed']} processed ({types}); {f['skipped']} skipped (unsupported type); {f['failed']} failed")
+    line = _reuse_line(passes)
+    if line:
+        print(line)
     read = []
     if pg["pdf_pages"]:
         read.append(f"PDF pages {pg['pdf_pages']} ({pg['pdf_text_layer']} text layer, {pg['pdf_ocr']} OCR)")
@@ -156,15 +232,15 @@ def cmd_run(args) -> int:
     if r.get("other_copies"):
         print(f"  {r['other_copies']} of them: another copy of an address, phone or other identifier "
               "redacted elsewhere, written differently (any case or punctuation)")
+    ms = r.get("misspellings") or {}
+    if ms.get("total"):
+        print(f"Misspellings of listed names redacted: {ms['total']} ({ms['typed_text']} in typed text)")
     print(f"Kept: {k['keep_list_occurrences']} keep-list occurrence(s), {k['kept_by_rule']} by rule, "
           f"{k['protected_citations']} protected citation span(s)")
     if s.get("withheld_pages"):
         print(f"Pages blanked whole: {_plural(s['withheld_pages'], 'page')} in {_plural(s['withheld_page_files'], 'file')} "
               "(scanned ID cards, and pages named on a names.txt PAGES line)")
-    lv = s.get("possible_misses_by_level") or {}
-    print(f"Possible misses to check: {s['possible_misses']}"
-          + (f" ({lv.get('likely', 0)} likely, {lv.get('check', 0)} worth a look, {lv.get('low', 0)} probably "
-             "ordinary words; the review sheet lists them in that order)" if s["possible_misses"] else ""))
+    print(_misses_line(s))
     names_txt = result.private / "names.txt"
     found = _plural(result.names_suggested, "person", "people")
     uncomment = "  Uncomment the real ones (a role after => is optional), delete the rest, then rerun."
@@ -246,6 +322,11 @@ def cmd_run(args) -> int:
               "(locked or read-only). It may carry an older, less-redacted name. Close it and rerun "
               "before anyone reads the output folder.")
     print(f"Network guard: on, {_plural(s['network_attempts_blocked'], 'attempt')} blocked")
+    parts = [f"read {_clock(spent['read'])}", f"detect {_clock(spent['detect'])}", f"copies {_clock(spent['copies'])}",
+             f"copies read back {_clock(spent['copies_read_back'])}"]
+    if chk is not None:
+        parts.append(f"check {_clock(spent['check'])}")
+    print(f"Time: {_clock(total)} ({', '.join(parts)}; {_plural(rounds, 'round')})")
     print()
     print(f"Matter folder: {result.matter}")
     print(f"Output folder: {result.out_dir}")
@@ -258,6 +339,10 @@ def cmd_run(args) -> int:
     if activated:
         print(f"names.txt: {_plural(activated, 'identifier line')} uncommented (now redacted), as asked.")
     if chk is None:
+        # No check ran, so the check section below (which has these lines) isn't printed.
+        from redact_local import ledger
+
+        _print_files(ledger.overview(result.private).counts())
         print(f'Before anyone reads the output: redact-local check "{result.matter}"')
     if result.legacy_out:
         print(f"Older output folder (before 0.2.0), no longer updated: {result.legacy_out}")
@@ -271,6 +356,13 @@ def cmd_run(args) -> int:
     if chk is not None:
         print()
         print("Check (run as part of this run):")
+        if _single is not None:
+            print("  This run covered one file or subfolder. The check looked at every output file in the matter, so "
+                  "its findings and its list of cleared files describe the whole matter.")
+            if fix is not None and fix.changed:
+                print("  names.txt gained lines (below), but only this file or subfolder was written again. The other "
+                      "files may still show those values, and the check counts them as findings: run the whole "
+                      "matter to apply the new lines everywhere.")
         if fix is not None and fix.changed:
             rounds = f" in {fix.rounds} rounds" if fix.rounds > 1 else ""
             print(f"  Fixed{rounds}: {_plural(fix.spellings, 'spelling')} added to existing names.txt lines, "
@@ -361,7 +453,8 @@ def cmd_check(args) -> int:
     log_path = matter / pipeline.PRIVATE / "run.log"
     with _quiet(log_path if log_path.parent.is_dir() else None):
         try:
-            result = check.run_check(args.matter, args.config, ok=args.ok, clear_ok=args.clear_ok)
+            result = check.run_check(args.matter, args.config, ok=args.ok, clear_ok=args.clear_ok,
+                                     full_review=args.full_review, show_all=args.all)
         except SafeError:
             raise
         except BaseException:
@@ -375,12 +468,28 @@ def cmd_check(args) -> int:
     return _print_check(result)
 
 
+def _print_files(counts: dict) -> None:
+    """Where the matter's files stand: cleared by the user, new, or reopened (ledger.py)."""
+    from redact_local import ledger
+
+    print(ledger.files_line(counts))
+    for line in ledger.notes(counts):
+        print(f"  {line}")
+
+
 def _print_check(result, after_run: bool = False) -> int:
     from redact_local import check
 
     print(f"Output files checked: {result.files}"
           + (f" ({_plural(result.copies, 'redacted copy', 'redacted copies')} read back, text and metadata)"
              if result.copies else ""))
+    if result.file_states:
+        _print_files(result.file_states)
+    # Findings whose every place is in a cleared file that had them when it was cleared:
+    # counted here, listed only by check --all, never open.
+    everything = result.show_all
+    seen = result.seen
+    shown = result.findings if everything else [f for f in result.findings if not f.hidden]
     if result.copies_unreadable:
         print(f"WARNING: {_plural(result.copies_unreadable, 'redacted copy', 'redacted copies')} could not be read "
               "back, so not checked (details in the private run.log). Don't share them until a rerun and check "
@@ -401,7 +510,7 @@ def _print_check(result, after_run: bool = False) -> int:
               ("word", "Words of a person's name on their own"), ("shape", "Identifier shapes"),
               ("ai", "Possible personal data (local AI)"), ("names", "names.txt problems")]
     for kind, label in labels:
-        fs = result.of(kind)
+        fs = [f for f in result.of(kind) if not f.hidden]
         extra = ""
         if kind == "ai" and ai is None:
             continue
@@ -411,28 +520,56 @@ def _print_check(result, after_run: bool = False) -> int:
                 cats[f.category] = cats.get(f.category, 0) + 1
             extra = " (" + ", ".join(f"{c} {n}" for c, n in sorted(cats.items())) + ")"
         print(f"{label}: {len(fs)}{extra}")
+    if seen:
+        print(f"Seen when you cleared their files: {_plural(len(seen), 'finding')}, not counted above "
+              + ("(listed below, marked; nothing waits on them)" if everything else
+                 "and not listed (check --all lists them; nothing waits on them)"))
     if result.reviewed or result.open:
         print(f"Possible personal data: {len(result.open)} open, {len(result.reviewed)} marked reviewed "
               "(publish waits on the open ones)")
+    focused = result.review == "focused"
+    graded_low = [f for f in result.findings if f.grade == "low" and not f.hidden]
+    if focused:
+        # Focused review (the profile's 'review'): what to read, and what is probably nothing.
+        eye_files = len({h.file for f in result.open for h in f.places()})
+        print(f"Needs your eye: {_plural(len(result.open), 'finding')} in {_plural(eye_files, 'file')}")
+        print(f"Probably nothing: {_plural(len(result.low), 'finding')} (one line each at the end of the report, "
+              "with the rule; publish doesn't wait on them, and they aren't written into names.txt)")
+        if result.one_name_lines:
+            nos = ", ".join(map(str, result.one_name_lines[:40])) + (" ..." if len(result.one_name_lines) > 40 else "")
+            print(f"Listed by one name only: names.txt {'line' if len(result.one_name_lines) == 1 else 'lines'} {nos}. "
+                  "A word beside one of these people's placeholders always needs your eye (it may be the other "
+                  "half of the name). Add the full name to the line to quiet them.")
     print(f"Skipped as ordinary words, keep-list terms or form labels: {_plural(result.skipped_values, 'value')}")
     if result.left_in:
         print(f"Left in on purpose (commented out in names.txt), not reported: {_plural(result.left_in, 'value')}")
     if not result.findings:
         print("Nothing found. That lowers the risk; it doesn't prove the output is clean.")
+    elif not shown:
+        print("Nothing new found: every finding is one you saw when you cleared its file. That lowers the risk; "
+              "it doesn't prove the output is clean.")
     else:
         print("Findings (ids and places only; the text is in the private report):")
-        for f in result.findings[:60]:
+        # "eye" comes first, so ids stay in order; then, with --all, the ones seen when cleared.
+        listed = [f for f in shown if f.grade != "low" or f.hidden]
+        for f in listed[:60]:
             if f.kind == "names":
                 print(f"  {f.id:<4} {f.note}")
                 continue
             who = f" [{f.placeholder}]" if f.placeholder else ""
             line = f", names.txt line {f.names_line}" if f.names_line else ""
             cat = f" {f.category}" if f.kind in {"shape", "ai"} else ""
+            places = f.places(everything)
             print(f"  {f.id:<4} {check._KIND_TEXT[f.kind]}{cat}{who}{line}: "
-                  f"{_plural(len(f.hits), 'place')} in {_plural(f.files, 'file')}"
-                  + (" (marked reviewed)" if f.reviewed else ""))
-        if len(result.findings) > 60:
-            print(f"  ... and {len(result.findings) - 60} more in the report.")
+                  f"{_plural(len(places), 'place')} in {_plural(len({h.file for h in places}), 'file')}"
+                  + (" (marked reviewed)" if f.reviewed else "")
+                  + (" (seen when cleared)" if f.hidden else
+                     f" (and {f.seen_places} more seen when cleared)" if f.seen_places and not everything else ""))
+        if len(listed) > 60:
+            print(f"  ... and {len(listed) - 60} more in the report.")
+        if graded_low:
+            ids = graded_low[0].id if len(graded_low) == 1 else f"{graded_low[0].id} to {graded_low[-1].id}"
+            print(f"  {ids}: graded probably nothing ({_plural(len(graded_low), 'finding')}), in the report.")
     print(f"Report: {result.report}")
     print("  It contains the original values. Open it yourself; Claude must not read it.")
     if after_run:
@@ -440,12 +577,70 @@ def _print_check(result, after_run: bool = False) -> int:
             print("  Open findings could not be put on a names.txt line by themselves. Read them in the report; "
                   "to redact one, add it to names.txt (uncommented) and rerun.")
     else:
-        if any(f.kind in {"known", "word", "neighbour"} and f.placeholder for f in result.findings):
+        if any(f.kind in {"known", "word", "neighbour"} and f.placeholder for f in shown):
             print(f'Add a finding\'s word to that person\'s names.txt line: redact-local adopt "{result.matter}" <id> ...')
         if result.open:
             print(f'Read in the report and fine as it is: redact-local check "{result.matter}" --ok <id> ...')
+    fs = result.file_states
+    if fs and fs["new"] + fs["reopened"]:
+        print(f'Once you have reviewed the {_plural(fs["new"] + fs["reopened"], "file")} not cleared yet: '
+              f'redact-local clear "{result.matter}" (it clears the ones with nothing that needs your eye; '
+              "from then on only what is new in them is shown)")
     problems = result.open or result.of("names") or result.copies_unreadable
     return EXIT_FINDINGS if problems else EXIT_OK
+
+
+def cmd_clear(args) -> int:
+    from redact_local import ledger, pipeline
+
+    matter, _scope = pipeline.matter_paths(args.matter)
+    log_path = matter / pipeline.PRIVATE / "run.log"
+    with _quiet(log_path if log_path.parent.is_dir() else None):
+        try:
+            result = ledger.clear(args.matter, args.target, as_is=args.as_is)
+        except SafeError:
+            raise
+        except BaseException:
+            _log_traceback(log_path)
+            raise
+    print(f"redact-local {build()} | clear")
+    line = f"Cleared: {_plural(result.cleared_now, 'file')} ({result.cleared_total} cleared in all)."
+    if result.waiting and result.waiting_findings:
+        line += (f" Still waiting: {_plural(result.waiting, 'file')} with "
+                 f"{_plural(result.waiting_findings, 'finding')} that {'needs' if result.waiting_findings == 1 else 'need'} "
+                 "your eye.")
+    elif result.waiting:
+        line += f" Still waiting: {_plural(result.waiting, 'file')}, none with a finding that needs your eye."
+    else:
+        line += " Nothing is waiting."
+    print(line)
+    _print_files(result.counts)
+    if result.held_back:
+        print(f"  {_plural(result.held_back, 'file')} left waiting because of open findings. Fix them in names.txt and "
+              "rerun; or, once you have read them in check.txt and they are fine as they are: "
+              f'redact-local clear "{result.matter}" --as-is')
+    if result.edited:
+        print(f"  {_plural(result.edited, 'file')} not cleared: the output was edited by hand after the run, and the "
+              "next run would write it again without the edit. To take something out for good, put it in names.txt "
+              "and rerun.")
+    print("A cleared file stays cleared across reruns. It re-opens if the file changes, is read differently, or "
+          "something redacted in it no longer is.")
+    return EXIT_OK
+
+
+def cmd_status(args) -> int:
+    from redact_local import ledger
+
+    st = ledger.status(args.matter)
+    print(f"redact-local {build()} | status")
+    _print_files(st.counts)
+    if st.checked:
+        print(f"Needs your eye: {_plural(st.open_findings, 'finding')} in {_plural(st.open_files, 'file')}")
+    else:
+        print("Needs your eye: not known. No check has looked at the output as it is now.")
+        print(f'  Run: redact-local check "{st.matter}"')
+    print(f"Open to read now: {_plural(st.listed, 'output file')} (cleared, nothing open); {st.waiting} waiting")
+    return EXIT_OK
 
 
 def _names_context(matter_arg):
@@ -578,6 +773,13 @@ def cmd_publish(args) -> int:
     if result.findings_reviewed:
         print(f"  {_plural(result.findings_reviewed, 'check finding')} published as "
               f"{'it is' if result.findings_reviewed == 1 else 'they are'}, marked reviewed (check --ok).")
+    if result.findings_low:
+        print(f"  {_plural(result.findings_low, 'check finding')} graded probably nothing (focused review) "
+              f"{'was' if result.findings_low == 1 else 'were'} not waited on; "
+              f"{'it is' if result.findings_low == 1 else 'they are'} listed at the end of check.txt.")
+    if result.findings_seen:
+        print(f"  {_plural(result.findings_seen, 'check finding')} in cleared files, seen when you cleared them, "
+              f"{'was' if result.findings_seen == 1 else 'were'} not waited on (check --all lists them).")
     if result.failed_sources:
         print(f"  {_plural(result.failed_sources, 'source file')} couldn't be read by the last run and "
               f"{'has' if result.failed_sources == 1 else 'have'} nothing to publish.")
@@ -612,8 +814,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "keep all of it redacted until you change and save names.txt.")
     r.add_argument("--no-check", action="store_true",
                    help="Don't run check after the output is written (and don't list its findings in names.txt).")
+    r.add_argument("--full-review", action="store_true",
+                   help="In the run's check, leave every finding open (and let the run write each into names.txt), "
+                        "and list every possible miss under its level on the review sheet, whatever the profile's "
+                        "'review' setting says. It can only widen a review, never narrow it.")
     r.add_argument("--no-cache", action="store_true",
-                   help="Read every file again (OCR included) instead of reusing the cached text.")
+                   help="Read every file again (OCR included), run the model over every text again, and write every "
+                        "output and copy again, instead of reusing what the last run left. What is redacted is the "
+                        "same either way.")
     r.add_argument("--redact-identifiers", action="store_true",
                    help="Before the run, uncomment every commented-out identifier line in names.txt (numbers, "
                         "addresses, emails, dates of birth), so they are redacted. People's lines are not touched.")
@@ -644,8 +852,29 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Mark findings from the last check reviewed, after you have read them in check.txt and "
                          "they are fine: ids (F3 F7) or a kind (known, neighbour, word, shape).")
     ch.add_argument("--clear-ok", action="store_true", help="Drop every reviewed mark for this matter.")
+    ch.add_argument("--full-review", action="store_true",
+                    help="Leave every finding open and list each in full, whatever the profile's 'review' setting "
+                         "says (a focused review grades some findings 'probably nothing').")
+    ch.add_argument("--all", action="store_true",
+                    help="Also list the findings you saw when you cleared their files (see 'clear'). Nothing "
+                         "waits on those either way.")
     ch.add_argument("--config", default=None, help="Config folder (default: the repo's config/).")
     ch.set_defaults(func=cmd_check)
+
+    cl = sub.add_parser("clear", help="Mark the files you have reviewed as cleared: from then on check shows only "
+                                      "what is new in them. Run it after check, on the same output.")
+    cl.add_argument("matter", help="The matter folder.")
+    cl.add_argument("target", nargs="?", default=None, metavar="file-or-subfolder",
+                    help="Clear only this original file, or the files in this subfolder (default: the whole matter).")
+    cl.add_argument("--as-is", action="store_true",
+                    help="Also clear files that have open findings, once you have read those in check.txt and they "
+                         "are fine as they are. Without it, only files with nothing that needs your eye are cleared.")
+    cl.set_defaults(func=cmd_clear)
+
+    st = sub.add_parser("status", help="Where the matter's files stand: cleared, new, reopened, and what needs "
+                                       "your eye. Counts only; loads no model and reads no document.")
+    st.add_argument("matter", help="The matter folder.")
+    st.set_defaults(func=cmd_status)
 
     wh = sub.add_parser("where", help="Which names.txt line a placeholder is on now.")
     wh.add_argument("matter", help="The matter folder.")
