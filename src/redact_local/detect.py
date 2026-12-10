@@ -145,6 +145,72 @@ _CLOSING = re.compile(
 )
 
 
+# Words a name field never holds: with one of these, what follows a form label is a sentence
+# ("CUSTOMER SIGNATURE itemized in this invoice", "NAME OF YOUR BANK"), not a name.
+_FUNCTION_WORDS = frozenset("""
+    a an the of to and or for in on by is are was be if it as at with from not no any all this that
+    these those you your yours we us our i my me he she they them their his her its may must shall
+    will can do does did has have had per via
+""".split())
+_FORM_NAME_MAX_WORDS = 5
+_TOKEN = re.compile(r"\S+")
+
+
+def form_name_span(text: str, start: int, end: int, ordinary, on_keep_list) -> tuple[int, int] | None:
+    """The name in what follows a NAME or CUSTOMER label (``patterns.form_fields``), or None.
+
+    The label only says a name may follow. On a scanned invoice the rest of the line can be a
+    paragraph of terms, and all of it used to be redacted as one "person". Taken now: the
+    words from the start that can be a name, five at most. A word ends the name when it has a
+    digit, is a function word ("of", "your"), is a keep-list term, ends in a colon (the next
+    label), or starts in lower case. An ordinary word alone ("SIGNATURE", "Page")
+    is no name; two or more are kept ("MARK PRICE"), since some names are made of them.
+
+    ``ordinary(word)`` and ``on_keep_list(word)`` are the engine's word tests."""
+    words: list[tuple[int, int, str]] = []
+    for m in _TOKEN.finditer(text, start, end):
+        tok = m.group(0)
+        core = tok.strip(".,;:'’\"()")
+        if (not core or tok.endswith(":") or not all(c.isalpha() or c in "'’-." for c in core)
+                or not core[0].isalpha() or core.lower() in _FUNCTION_WORDS or on_keep_list(core)
+                or not core[0].isupper()):
+            break
+        words.append((m.start(), m.end(), core))
+        if len(words) == _FORM_NAME_MAX_WORDS or tok.endswith((";", ".")) and len(core) > 2:
+            break
+    if not words:
+        return None
+    if len(words) == 1 and ordinary(words[0][2]):
+        return None
+    a, b = _trim(text, words[0][0], words[-1][1])
+    return (a, b) if b > a else None
+
+
+def ocr_person_core(text: str, start: int, end: int) -> tuple[int, int]:
+    """A name the model found in OCR'd text, without what the OCR ran into its ends: a number
+    or a timestamp ("Fakerton on2031-01-0209:15:00PST" -> "Fakerton"), or a stray letter or
+    two in lower case ("Fakerton e"). Only whole words at the ends go, and only these: all
+    digits and punctuation, four or more digits, or one or two lower-case letters. The span
+    may come back empty."""
+    toks = [m.span() for m in _TOKEN.finditer(text, start, end)]
+
+    def noise(a: int, b: int) -> bool:
+        tok = text[a:b]
+        digits = sum(c.isdigit() for c in tok)
+        if digits >= 4 or not any(c.isalpha() for c in tok):
+            return True
+        core = tok.strip(".,;:'’\"()")
+        return core.isalpha() and core.islower() and len(core) <= 2
+
+    while toks and noise(*toks[-1]):
+        toks.pop()
+    while toks and noise(*toks[0]):
+        toks.pop(0)
+    if not toks:
+        return start, start
+    return _trim(text, toks[0][0], toks[-1][1])
+
+
 def _word_name_position(text: str, a: int, b: int) -> bool | None:
     """Whether the capitalized word at text[a:b] sits where a name goes.
 
@@ -756,6 +822,7 @@ class Engine:
                                            fixed=fixed, primary=entry.canonical, priority=P_NAMES_STRUCT,
                                            kind="value"))
 
+        ocr = ocr_ranges(text)
         # Presidio + spaCy, chunked: the model pass, from the cache when the text was seen before.
         for mc in self._model(text):
             offset = mc.offset
@@ -772,6 +839,10 @@ class Engine:
                     for a, b in model_person_parts(text, start, end):
                         candidates.append(Span(a, b, cat, detector, ident_for(cat, text[a:b]), priority=prio))
                     continue
+                if cat == "PERSON" and name == "SpacyRecognizer" and any(a <= start < b for a, b in ocr):
+                    start, end = ocr_person_core(text, start, end)
+                    if end <= start:
+                        continue
                 candidates.append(Span(start, end, cat, detector, ident_for(cat, text[start:end]), priority=prio))
             for a, b in mc.capitals:
                 candidates.append(Span(offset + a, offset + b, "PERSON", "spaCy NER (capitals)",
@@ -794,9 +865,14 @@ class Engine:
         candidates.extend(self._word_names(text))
 
         # OCR'd text: labelled form fields, and names.txt names the OCR misspelled.
-        ocr = ocr_ranges(text)
         for start, end, cat, name in [*patterns.form_fields(text, ocr), *patterns.capitals_addresses(text, ocr)]:
             prio = P_PERSON if cat == "PERSON" else P_STRUCT
+            if cat == "PERSON" and name.startswith("form label"):
+                # The label says a name may follow, not that the whole line is one.
+                part = form_name_span(text, start, end, self._ordinary, self.on_keep_list)
+                if part is None:
+                    continue
+                start, end = part
             candidates.append(Span(start, end, cat, name, ident_for(cat, text[start:end]), priority=prio))
         if ocr and self._fuzzy:
             candidates.extend(self._ocr_misspellings(text, ocr))

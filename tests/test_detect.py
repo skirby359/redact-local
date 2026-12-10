@@ -193,6 +193,73 @@ def test_ocr_glued_misspelled_and_labelled_names(tmp_path):
     assert "Make" not in redacted                                # an ordinary word is never a misspelling
 
 
+def test_form_label_takes_the_name_not_the_rest_of_the_line(tmp_path):
+    # A scanned invoice: "CUSTOMER" starts a line of terms, and the whole line used to be
+    # redacted and listed in names.txt as one person.
+    engine = _engine_with_names(tmp_path, "")
+    terms = ("SIGNATURE itemized in this Invoice and that you received any replaced parts as "
+             "requested by you. YOU HEREBY AUTHORIZE US TO MAKE RECURRING CALLS AND TEXTS")
+    text = ("--- page 1 ---\n[OCR]\n"
+            f"CUSTOMER {terms}\n"
+            "NAME OF YOUR BANK\n"
+            "NAME Page 2\n"
+            "NAME Zorbleflax Wibbleton 509-555-0100 HOME PHONE\n"
+            "CUSTOMER WIBBLETON, ZORBLEFLAX Q. Phone: none\n"
+            "NAME MARK PRICE\n"
+            "CUSTOMER SERVICE OF YOUR VEHICLE\n")
+    spans = engine.analyze(text).spans
+    labelled = [text[s.start:s.end] for s in spans if s.detector.startswith("form label")]
+    # The model may find a name itself; whatever the label yields is one of the three names.
+    assert "WIBBLETON, ZORBLEFLAX Q" in labelled
+    assert set(labelled) <= {"Zorbleflax Wibbleton", "WIBBLETON, ZORBLEFLAX Q", "MARK PRICE"}
+    assert any("Zorbleflax Wibbleton" in text[s.start:s.end] for s in spans if s.category == "PERSON")
+    people = [text[s.start:s.end] for s in spans if s.category == "PERSON"]
+    assert all(len(p.split()) <= 5 for p in people), [len(p.split()) for p in people]
+    assert "MARK PRICE" in people
+    assert not any("SIGNATURE" in p or "BANK" in p or "SERVICE" in p for p in people)
+
+
+def test_form_name_span_rules():
+    from redact_local.detect import form_name_span
+
+    ordinary = {"signature", "page", "mark", "price", "service", "phone", "paid", "bank"}.__contains__
+
+    def take(value):
+        got = form_name_span(value, 0, len(value), lambda w: ordinary(w.lower()), lambda w: w == "Kept")
+        return value[got[0]:got[1]] if got else None
+
+    assert take("Zorbleflax Wibbleton") == "Zorbleflax Wibbleton"
+    assert take("Zorbleflax wibbled the invoice") == "Zorbleflax"            # lower case ends it
+    assert take("Zorbleflax O'Wibble-Fake Jr.") == "Zorbleflax O'Wibble-Fake Jr"
+    assert take("Zorbleflax Kept Wibbleton") == "Zorbleflax"                # a keep-list term ends it
+    assert take("Zorbleflax Phone: 5") == "Zorbleflax"                      # the next label
+    assert take("OF YOUR BANK") is None                                     # a function word first
+    assert take("Qa Qb Qc Qd Qe Qf Qg") == "Qa Qb Qc Qd Qe"                 # five words at most
+    assert take("SIGNATURE") is None and take("Page 2") is None
+    assert take("MARK PRICE") == "MARK PRICE"
+    assert take("2031-01-02") is None and take("") is None
+
+
+def test_ocr_name_loses_the_number_run_into_it(tmp_path):
+    from redact_local.detect import ocr_person_core
+
+    def core(value):
+        a, b = ocr_person_core(value, 0, len(value))
+        return value[a:b]
+
+    assert core("Wibbleton on2031-01-0209:15:00PST") == "Wibbleton"
+    assert core("Wibbleton e") == "Wibbleton"
+    assert core("Page 2") == "Page"
+    assert core("Zorbleflax de Wibbleton") == "Zorbleflax de Wibbleton"   # only the ends
+    assert core("Wibbleton2") == "Wibbleton2"                              # a name with a digit run in stays whole
+    assert core("12 34") == ""
+    # In a run: the name is redacted, the timestamp beside it is not part of the person.
+    engine = _engine_with_names(tmp_path, "")
+    text = "--- page 1 ---\n[OCR]\nE-signed by Zorbleflax Wibbleton on2031-01-0209:15:00PST\n"
+    people = [text[s.start:s.end] for s in engine.analyze(text).spans if s.category == "PERSON"]
+    assert people and all("2031" not in p for p in people)
+
+
 def test_ocr_name_that_is_also_an_ordinary_word(tmp_path):
     # "Grant" is an English word; OCR context is what makes it a name.
     engine = _engine_with_names(tmp_path, "Grant Fakerton\n")
