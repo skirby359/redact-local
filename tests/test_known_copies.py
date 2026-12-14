@@ -111,6 +111,77 @@ def test_adopt_takes_a_known_identifier_finding(tmp_path):
     assert ph in names.parse(names_txt).identifier_forms              # the line is active now
 
 
+def _spread(text, forms: dict[str, str], spans=(), kept=(), left_in=frozenset()):
+    """Run the copy-spreading step alone on one text. ``forms``: placeholder -> spelling."""
+    from types import SimpleNamespace
+
+    from redact_local import pipeline
+    from redact_local.detect import Analysis
+
+    a = Analysis(text, spans=list(spans), kept=list(kept))
+    fr = SimpleNamespace(analysis=a, name_analyses=[], left_in=sum(1 for k in kept if k.reason == pipeline.LEFT_IN))
+    registry = SimpleNamespace(rows={ph: {v: 1} for ph, v in forms.items()},
+                               category={ph: "ADDRESS" for ph in forms})
+    names_file = SimpleNamespace(identifier_forms={ph: [v] for ph, v in forms.items()})
+    added = pipeline._redact_known_identifiers([fr], registry, names_file, set(left_in))
+    return added, a, fr
+
+
+def _at(text, part):
+    i = text.index(part)
+    return i, i + len(part)
+
+
+def test_a_value_left_in_inside_a_copy_gives_way_to_it():
+    # The phone detector took the house number for a phone; the user left that "phone" in.
+    from redact_local.detect import Kept
+    from redact_local.pipeline import LEFT_IN
+
+    text = "Mailing Address: _48213 FAKEROAD 12 E FAKERTON, WA\n"
+    house = Kept(*_at(text, "48213"), "48213", "PHONE", LEFT_IN, "PhoneRecognizer")
+    added, a, fr = _spread(text, {"ADDRESS-4": "48213 FAKEROAD"}, kept=[house], left_in={"PHONE-9"})
+    assert added == 1
+    assert [(s.placeholder, text[s.start:s.end]) for s in a.spans] == [("ADDRESS-4", "48213 FAKEROAD")]
+    assert house not in a.kept and fr.left_in == 0
+
+
+def test_a_value_left_in_across_the_edge_of_a_copy_still_blocks_it():
+    from redact_local.detect import Kept
+    from redact_local.pipeline import LEFT_IN
+
+    text = "Mailing Address: 48213 FAKEROAD 12 E FAKERTON, WA\n"
+    across = Kept(*_at(text, "FAKEROAD 12"), "FAKEROAD 12", "PERSON", LEFT_IN, "SpacyRecognizer")
+    added, a, _fr = _spread(text, {"ADDRESS-4": "48213 FAKEROAD"}, kept=[across], left_in={"PERSON-7"})
+    assert added == 0 and not a.spans and across in a.kept
+
+
+def test_a_redaction_inside_a_copy_gives_way_but_one_that_is_the_copy_stays():
+    from redact_local.detect import Span
+
+    text = "Home: 48213 FAKEROAD, and again 48213 FAKEROAD.\n"
+    first, second = _at(text, "48213 FAKEROAD"), (text.rindex("48213"), text.rindex("FAKEROAD") + 8)
+    phone = Span(first[0], first[0] + 5, "PHONE", "PhoneRecognizer", "PHONE|48213", value="48213", placeholder="PHONE-9")
+    same = Span(*second, "ADDRESS", "regex:street-address", "ADDRESS|x", value="48213 FAKEROAD", placeholder="ADDRESS-4")
+    added, a, _fr = _spread(text, {"ADDRESS-4": "48213 FAKEROAD"}, spans=[phone, same])
+    assert added == 1
+    assert [(s.placeholder, s.detector, text[s.start:s.end]) for s in a.spans] == [
+        ("ADDRESS-4", "known value (another copy)", "48213 FAKEROAD"),
+        ("ADDRESS-4", "regex:street-address", "48213 FAKEROAD")]
+
+
+def test_a_copy_glued_to_a_redaction_is_found_but_not_one_glued_to_a_word():
+    # OCR ran a form's street, unit and city together; the run-together street is redacted.
+    from redact_local.detect import Span
+
+    text = "Street48213NFAKERST12B Fakeview\nAlso X12B Fakeview and 12B Fakevieworth.\n"
+    street = Span(*_at(text, "48213NFAKERST"), "ADDRESS", "known value (another copy)", "KNOWN|ADDRESS-15",
+                  value="48213NFAKERST", placeholder="ADDRESS-15")
+    added, a, _fr = _spread(text, {"ADDRESS-40": "12B Fakeview"}, spans=[street])
+    assert added == 1
+    got = [(s.placeholder, text[s.start:s.end], s.start) for s in a.spans]
+    assert got == [("ADDRESS-15", "48213NFAKERST", 6), ("ADDRESS-40", "12B Fakeview", 19)]
+
+
 def test_console_shows_the_count_only(tmp_path):
     m, _names_txt = _matter(tmp_path)
     proc = cli("run", str(m), "--config", str(CONFIG), cwd=tmp_path)

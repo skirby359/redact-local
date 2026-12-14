@@ -425,6 +425,23 @@ def _identifier_regex(value: str, category: str) -> re.Pattern | None:
     return patterns.known_value_regex(v, category, min_chars=5)
 
 
+# The guards known_value_regex puts round a value: not inside a longer word, or for a number
+# matched on its digits, not inside a longer number. (lookbehind, lookahead, the characters
+# they keep out.)
+_GUARDS = ((r"(?<![^\W_])", r"(?![^\W_])", str.isalnum), (r"(?<!\d)", r"(?!\d)", str.isdigit))
+
+
+def _unguarded(rx: re.Pattern) -> tuple[re.Pattern, object] | None:
+    """``rx`` without the guards at its ends, and the test for a character the guards keep out.
+    None for a pattern without them (an email, a handle, a run-together form already found
+    inside words)."""
+    for before, after, inside in _GUARDS:
+        p = rx.pattern
+        if p.startswith(before) and p.endswith(after) and len(p) > len(before) + len(after):
+            return re.compile(p[len(before):len(p) - len(after)], rx.flags), inside
+    return None
+
+
 def _redact_known_identifiers(results: list[FileResult], registry: Registry, names_file: names.NamesFile,
                               left_in: set[str]) -> int:
     """Redact every copy of an identifier this run redacts somewhere, as the same placeholder.
@@ -433,8 +450,20 @@ def _redact_known_identifiers(results: list[FileResult], registry: Registry, nam
     beside "1234 Fakewood Ave NE") could stay in the output, and an identifier line in
     names.txt builds no matcher of its own. Each spelling in the key, and each form on an
     active identifier line, is looked for whole, in any case and with any punctuation between
-    its words. A copy that overlaps a redaction, a keep-list term, a protected citation or a
-    value left in is not touched. Returns the number of copies added."""
+    its words.
+
+    A copy that overlaps a protected citation or an official's details, or only part of a
+    redaction or of a value left in, is not touched; nor is one a keep-list term covers whole.
+    A redaction or a value left in that lies wholly inside a copy gives way to it: a house
+    number the phone detector took for a phone, which the user left in as "not a phone", must
+    not keep the street address round it in the output. The value stays in wherever it stands
+    on its own.
+
+    A copy glued to a redaction ("1234NFAKERST12B Fakeview", where the run-together street
+    is redacted) counts as standing on its own at that edge: in the output a placeholder stands
+    there, which is how ``check`` reads it.
+
+    Returns the number of copies added."""
     from redact_local.detect import Span
 
     phs = {s.placeholder for fr in results for a in _analyses(fr) for s in a.spans
@@ -449,34 +478,71 @@ def _redact_known_identifiers(results: list[FileResult], registry: Registry, nam
         for form in sorted(forms, key=len, reverse=True):
             rx = _identifier_regex(form, cat)
             if rx is not None:
-                matchers.append((rx, ph, cat))
+                matchers.append((rx, _unguarded(rx), ph, cat))
     added = 0
     for fr in results:
         if fr.analysis is None:          # failed: no output to redact
             continue
         for a in _analyses(fr):
-            # Blocks any overlap: a redaction, a protected citation, a value left in, an
-            # official's details. A keep-list term blocks only a copy it covers whole, as it
-            # does for the detectors ("NE" on the keep list doesn't save "1234 Fakewood Ave NE").
-            # The model's guesses this profile doesn't redact block nothing.
-            taken = [(s.start, s.end) for s in a.spans] + [(p[0], p[1]) for p in a.protected]
-            taken += [(k.start, k.end) for k in a.kept if not k.reason.startswith(("policy", "keep list"))]
+            # Blocks any overlap: a protected citation, an official's details. A keep-list term
+            # blocks only a copy it covers whole, as it does for the detectors ("NE" on the keep
+            # list doesn't save "1234 Fakewood Ave NE"). The model's guesses this profile
+            # doesn't redact block nothing. Redactions and values left in: see the docstring.
+            fixed = [(p[0], p[1]) for p in a.protected]
+            fixed += [(k.start, k.end) for k in a.kept if not k.reason.startswith(("policy", "keep list", LEFT_IN))]
             covers = [(h[0], h[1]) for h in a.keep_hits]
             covers += [(k.start, k.end) for k in a.kept if k.reason.startswith("keep list")]
-            new = []
-            for rx, ph, cat in matchers:
+            spans = list(a.spans)
+            left = [k for k in a.kept if k.reason == LEFT_IN]
+            new: list = []
+
+            def place(s0: int, s1: int, value: str, ph: str, cat: str) -> None:
+                nonlocal spans, left
+                if any(s0 < t1 and t0 < s1 for t0, t1 in fixed) or any(c0 <= s0 and s1 <= c1 for c0, c1 in covers):
+                    return
+                if any(s0 < s.end and s.start < s1 for s in new):
+                    return
+                inside_s, inside_k = [], []
+                for s in spans:
+                    if s0 < s.end and s.start < s1:
+                        if not (s0 <= s.start and s.end <= s1) or (s.start, s.end) == (s0, s1):
+                            return                  # straddles the copy, or already redacts it
+                        inside_s.append(s)
+                for k in left:
+                    if s0 < k.end and k.start < s1:
+                        if not (s0 <= k.start and k.end <= s1):
+                            return
+                        inside_k.append(k)
+                spans = [s for s in spans if s not in inside_s]
+                left = [k for k in left if k not in inside_k]
+                fr.left_in -= len(inside_k)
+                new.append(Span(s0, s1, cat, KNOWN_COPY, f"KNOWN|{ph}", value=value, placeholder=ph))
+
+            for rx, _loose, ph, cat in matchers:
                 for m in rx.finditer(a.text):
+                    place(*m.span(), m.group(0), ph, cat)
+            # Copies glued to a redaction: the redaction's edge stands in for the guard.
+            text = a.text
+            for _rx, loose, ph, cat in matchers:
+                if loose is None:
+                    continue
+                pattern, inside = loose
+                for m in pattern.finditer(text):
                     s0, s1 = m.span()
-                    if any(s0 < t1 and t0 < s1 for t0, t1 in taken) or any(c0 <= s0 and s1 <= c1 for c0, c1 in covers):
-                        continue
-                    taken.append((s0, s1))
-                    new.append(Span(s0, s1, cat, KNOWN_COPY, f"KNOWN|{ph}", value=m.group(0), placeholder=ph))
+                    ends = {s.end for s in (*spans, *new)}
+                    starts = {s.start for s in (*spans, *new)}
+                    glued_before = s0 > 0 and inside(text[s0 - 1])
+                    glued_after = s1 < len(text) and inside(text[s1])
+                    if (glued_before or glued_after) and (not glued_before or s0 in ends) \
+                            and (not glued_after or s1 in starts):
+                        place(s0, s1, m.group(0), ph, cat)
             if new:
                 def hit(x0, x1):
                     return any(x0 < s.end and s.start < x1 for s in new)
-                a.spans = sorted([*a.spans, *new], key=lambda s: s.start)
+                a.spans = sorted([*spans, *new], key=lambda s: s.start)
+                gone = [k for k in a.kept if k.reason == LEFT_IN and k not in left]
                 a.misses = [x for x in a.misses if not hit(x[0], x[1])]
-                a.kept = [k for k in a.kept if not (k.reason.startswith("policy") and hit(k.start, k.end))]
+                a.kept = [k for k in a.kept if k not in gone and not (k.reason.startswith("policy") and hit(k.start, k.end))]
                 added += len(new)
     return added
 
