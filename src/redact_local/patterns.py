@@ -247,6 +247,47 @@ def driver_licenses(text: str) -> Iterator[tuple[int, int, str, str]]:
             yield m.start(), m.end(), "DRIVER-LICENSE", "regex:wa-driver-license (run together)"
 
 
+# A driver's licence number beside its label on a DOL form ("Driver license/ID card number",
+# a power of attorney or a name affidavit). OCR misreads the label ("Drivar Iicense/lD card
+# rumber", "licanbe or (D card numbe!") and the number ("QXL|-12-3456"), which is then not in
+# WA's WDL format. "D card" counts only after I, l, 1, |, (, [, /, t, f or a space, so "and
+# card" is not one; "license number" alone is not one either (a dealer's licence).
+_DL_LABEL = re.compile(
+    r"(?i)(?<![^\sil1|(\[/tf])D\s*card\b"
+    r"|driv[ea]r'?s?\W{0,3}[li1|][il1|]?[cs][ea]n[cs]e"
+    r"|(?<![A-Za-z])D\.?\s?L\.?\s*(?:#|no\.?(?![a-z])|num)")
+_DL_LIKE = re.compile(r"(?<![A-Za-z0-9|\-\[])[A-Za-z0-9][A-Za-z0-9|\-]{4,20}(?![A-Za-z0-9|\-\]])")
+_DOL_FORM_CODE = re.compile(r"(?i)T[DO0][-.]?\d{3}[-.]\d{3}")
+_RULE_CITE = re.compile(r"(?i)(?:\b(?:WAC|RCW|CFR|USC|U\.S\.C\.)|§)\s*$")
+
+
+def driver_licenses_near_label(text: str) -> Iterator[tuple[int, int, str, str]]:
+    """A number beside a driver's licence label: on the label's line or the line just above or
+    below it, 6 to 16 letters and digits, at least one letter and five digits. Not a DOL form
+    code, a rule citation, a phone, a VIN (17), or a WDL number (``driver_licenses`` has it).
+    An all-digit licence (some states issue them) is not taken here: beside the phone column
+    it can't be told from a phone."""
+    seen: set[tuple[int, int]] = set()
+    for lab in _DL_LABEL.finditer(text):
+        line_start, end = _label_window(text, lab.start(), lab.end())
+        start = text.rfind("\n", 0, line_start - 1) + 1 if line_start else 0    # the line above it
+        window = text[start:end]
+        phones_at = [(m.start(), m.end()) for rx in (PHONE_RE, OCR_PHONE_RE) for m in rx.finditer(window)]
+        for m in _DL_LIKE.finditer(window):
+            tok = m.group(0)
+            chars = re.sub(r"[^A-Za-z0-9]", "", tok)
+            if not (6 <= len(chars) <= 16) or sum(c.isdigit() for c in chars) < 5 or not any(c.isalpha() for c in chars):
+                continue
+            if _DOL_FORM_CODE.fullmatch(tok) or WA_DL_GLUED_RE.search(tok) or _RULE_CITE.search(window[:m.start()]):
+                continue
+            if any(m.start() < b and a < m.end() for a, b in phones_at):
+                continue
+            span = (start + m.start(), start + m.end())
+            if span not in seen:
+                seen.add(span)
+                yield span[0], span[1], "DRIVER-LICENSE", "regex:driver-license-near-label"
+
+
 def ocr_identifiers(text: str) -> Iterator[tuple[int, int, str, str]]:
     """Emails OCR ran together without their @, and a card's last four digits."""
     for m in GLUED_EMAIL_RE.finditer(text):
@@ -338,8 +379,8 @@ def plates(text: str) -> Iterator[tuple[int, int, str, str]]:
             yield m.start(), m.end(), "PLATE", "regex:licence-plate"
 
 
-ALL = (handles, addresses, dates_of_birth, tickets, emails, phones, driver_licenses, vins, vins_near_label, plates,
-       ocr_identifiers)
+ALL = (handles, addresses, dates_of_birth, tickets, emails, phones, driver_licenses, driver_licenses_near_label, vins,
+       vins_near_label, plates, ocr_identifiers)
 
 
 # ── Display names in email headers ─────────────────────────────────────────
@@ -465,14 +506,26 @@ def long_numbers(text: str) -> Iterator[tuple[int, int]]:
 # ── A value already known, wherever and however it is written ──────────────
 
 DIGIT_CATEGORIES = frozenset({"PHONE", "SSN", "CARD"})
+# What OCR leaves inside a long identifier: one mark between two of its characters, never a
+# line break (known_value_regex).
+_BREAK = r"[ .,\-]?"
+
+
+def _breakable(tokens: list[str]) -> bool:
+    """A value of one word of ten or more characters with a digit in it: a VIN, an account or
+    licence number. Its copies may be broken anywhere by a stray mark. A word without digits
+    is a word, and a shorter value stays exact."""
+    return len(tokens) == 1 and len(tokens[0]) >= 10 and any(c.isdigit() for c in tokens[0])
 
 
 def known_value_regex(value: str, category: str, min_chars: int = 3) -> re.Pattern | None:
     """Every copy of a known value: any case, up to three punctuation or space characters
     between its words. "1234 Fakewood Ave NE" also finds "1234 FAKEWOOD AVE. NE" and
-    "1234 fakewood ave ne". A phone, SSN or card number matches on its digits. None for a
-    value too short to look for: fewer than seven digits, or fewer than ``min_chars``
-    letters and digits."""
+    "1234 fakewood ave ne". A phone, SSN or card number matches on its digits. A long
+    identifier of one word with digits in it (a VIN) also matches with one space, period,
+    comma or hyphen between two of its characters, as OCR breaks it. None for a value too
+    short to look for: fewer than seven digits, or fewer than ``min_chars`` letters and
+    digits."""
     if category in DIGIT_CATEGORIES:
         digits = re.sub(r"\D", "", value)
         if len(digits) < 7:
@@ -481,7 +534,12 @@ def known_value_regex(value: str, category: str, min_chars: int = 3) -> re.Patte
     tokens = re.findall(r"[^\W_]+", value)
     if not tokens or sum(len(t) for t in tokens) < min_chars:
         return None
-    body = r"[\W_]{0,3}".join(re.escape(t) for t in tokens)
+    if _breakable(tokens):
+        # A long identifier OCR broke with a stray mark ("1FAKE2345.6XY78901", a VIN read off a
+        # title form): one space, period, comma or hyphen may stand between two of its characters.
+        body = _BREAK.join(re.escape(c) for c in tokens[0])
+    else:
+        body = r"[\W_]{0,3}".join(re.escape(t) for t in tokens)
     if len(tokens) == 1 and len(tokens[0]) >= 8 and re.search(r"\d", value) and re.search(r"[^\W\d_]", value):
         # A run-together form with letters and digits ("1234NFAKERST") is how OCR leaves an
         # address on a form, glued to what stood beside it ("B1234NFAKERST"): look inside words.
@@ -510,4 +568,6 @@ def longest_word(value: str, category: str = "") -> str:
     if category in DIGIT_CATEGORIES:
         return ""
     words = re.findall(r"[^\W_]+", value)
+    if _breakable(words):
+        return ""          # a copy may be broken anywhere (known_value_regex): every text is searched
     return fold(max(words, key=len)) if words else ""

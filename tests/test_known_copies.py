@@ -121,7 +121,7 @@ def _spread(text, forms: dict[str, str], spans=(), kept=(), left_in=frozenset())
     a = Analysis(text, spans=list(spans), kept=list(kept))
     fr = SimpleNamespace(analysis=a, name_analyses=[], left_in=sum(1 for k in kept if k.reason == pipeline.LEFT_IN))
     registry = SimpleNamespace(rows={ph: {v: 1} for ph, v in forms.items()},
-                               category={ph: "ADDRESS" for ph in forms})
+                               category={ph: ph.rsplit("-", 1)[0] for ph in forms})
     names_file = SimpleNamespace(identifier_forms={ph: [v] for ph, v in forms.items()})
     added = pipeline._redact_known_identifiers([fr], registry, names_file, set(left_in))
     return added, a, fr
@@ -180,6 +180,43 @@ def test_a_copy_glued_to_a_redaction_is_found_but_not_one_glued_to_a_word():
     assert added == 1
     got = [(s.placeholder, text[s.start:s.end], s.start) for s in a.spans]
     assert got == [("ADDRESS-15", "48213NFAKERST", 6), ("ADDRESS-40", "12B Fakeview", 19)]
+
+
+def test_a_long_identifier_broken_by_an_ocr_mark_is_still_a_copy():
+    # OCR put a period inside a VIN on a title form; the VIN's names.txt line is active.
+    text = "Vehicle 2018 FAKEMAKE\n1FAKE2345.6XY78901\nand again 1fake23456xy-78901, 1FAKE 23456XY78901.\n"
+    added, a, _fr = _spread(text, {"VIN-2": "1FAKE23456XY78901"})
+    assert added == 3
+    assert [text[s.start:s.end] for s in a.spans] == ["1FAKE2345.6XY78901", "1fake23456xy-78901", "1FAKE 23456XY78901"]
+    assert all(s.placeholder == "VIN-2" for s in a.spans)
+
+
+def test_a_broken_copy_needs_every_character_on_one_line_and_short_values_stay_exact():
+    from redact_local import patterns
+
+    rx = patterns.known_value_regex("1FAKE23456XY78901", "VIN")
+    assert not rx.search("1FAKE2345.6XY7890 ")            # a character short
+    assert not rx.search("1FAKE2345\n6XY78901")            # not across a line
+    assert not rx.search("1FAKE2345 - 6XY78901")           # one mark between two characters, not a phrase
+    assert patterns.longest_word("1FAKE23456XY78901", "VIN") == ""   # a file without the whole run is still searched
+    plate = patterns.known_value_regex("FAK3219", "PLATE")
+    assert plate.search("plate FAK3219") and not plate.search("plate FAK.3219")    # short: exact
+    word = patterns.known_value_regex("Fakertonworks", "VALUE")
+    assert not word.search("Fakerton.works")               # no digits: a word, not an identifier
+
+
+def test_a_run_redacts_a_broken_copy_and_check_finds_one_added_by_hand(tmp_path):
+    m = tmp_path / "Matter 031"
+    m.mkdir()
+    (m / "a.txt").write_text("The title shows VIN: 1FAKE23456XY78901 for the van.\n", encoding="utf-8")
+    (m / "b.txt").write_text("The lender's copy reads 1FAKE2345.6XY78901 instead.\n", encoding="utf-8")
+    run(m)
+    out = _out(m)
+    assert "78901" not in out["a"] and "78901" not in out["b"]
+    p = next((m / "redacted").rglob("b*.txt"))
+    p.write_text(p.read_text(encoding="utf-8") + "\nAlso 1FAKE23456X,Y78901.\n", encoding="utf-8")
+    known = [f for f in check.run_check(m, CONFIG).of("known") if (f.placeholder or "").startswith("VIN-")]
+    assert known
 
 
 def test_console_shows_the_count_only(tmp_path):

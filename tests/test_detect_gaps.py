@@ -49,6 +49,36 @@ def test_ocr_garbled_vin_next_to_a_label():
     assert not _detector_hits(patterns.vins_near_label, "KEVIN QZXFAK3RBTRO8LW")
 
 
+def test_licence_number_beside_a_dol_licence_label():
+    # Washington DOL power-of-attorney and name-affidavit forms: the number OCR read sits on the
+    # label's line, or on the line above or below it, and is not in WA's WDL format.
+    det = patterns.driver_licenses_near_label
+    after = ("Name of person granting Power of Attorney Driver license/ID card number (Area code) Phone number\n"
+             "Zed Fakerton QXZ-98-7654 (555) 555-0100\n")
+    above = "QXL-12-3456\nWashington driver license/ID card number\n11/11/2026\n"
+    garbled = "Name af person ganting Powar Drivar Iicense/lD card rumber (Area code) Phone number\nZed Fakerton QXL|-12-3456\n"
+    owner = "Zed Fakerton QXZ-98-7654\nTYPE or PRINT registered owner name licanbe or (D card numbe! Phone\n"
+    assert _detector_hits(det, after) == [("QXZ-98-7654", "DRIVER-LICENSE")]
+    assert _detector_hits(det, above) == [("QXL-12-3456", "DRIVER-LICENSE")]
+    assert _detector_hits(det, garbled) == [("QXL|-12-3456", "DRIVER-LICENSE")]
+    assert _detector_hits(det, owner) == [("QXZ-98-7654", "DRIVER-LICENSE")]
+    # Not without a label, not beside a dealer's licence label, and not two lines away.
+    assert not _detector_hits(det, "Zed Fakerton QXZ-98-7654 (555) 555-0100\n")
+    assert not _detector_hits(det, "Buying dealer's state license number\nQXZ-98-7654\n")
+    assert not _detector_hits(det, "Driver license/ID card number\nSigned\nQXZ-98-7654\n")
+    # Not a form code, a rule citation, a date, a deal number, a phone, a VIN, or a WDL number
+    # (the WA detector has that one).
+    near = ("Washington driver license/ID card number\n"
+            "TD-420-047 (R/8/16)WA WAC 308-56A-315 11-11-26 DEAL# 33974 555-0100 1FAKE23456XY78901 WDLFAKE0X12Q\n")
+    assert not _detector_hits(det, near)
+
+
+def test_licence_number_beside_a_label_is_redacted_as_a_licence():
+    text = "Zed Fakerton QXZ-98-7654\nWashington driver license/ID card number\n"
+    got = {(v, cat) for v, cat, _d in _spans(text)}
+    assert ("QXZ-98-7654", "DRIVER-LICENSE") in got
+
+
 def test_licence_plates_next_to_a_label():
     assert _detector_hits(patterns.plates, "License plate: FAK3219") == [("FAK3219", "PLATE")]
     assert _detector_hits(patterns.plates, "LICENSE NO.\n FAK 3219\n") == [("FAK 3219", "PLATE")]
