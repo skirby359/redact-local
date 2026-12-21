@@ -56,7 +56,7 @@ def test_a_split_layer_over_a_full_page_picture_is_read_once_by_ocr(tmp_path):
     assert "Fakerton" in ex.text and "Fa ke" not in ex.text          # OCR's reading, not the layer's
     assert [r.kind for r in ex.regions] == ["pdf-page"]
     assert any("split into scraps" in n for n in ex.notes)
-    assert not extract.same_as_schema_1(p)
+    assert not extract.same_as_schema(p, 1) and extract.same_as_schema(p, 2)
 
 
 def test_other_text_pages_are_read_as_before(tmp_path):
@@ -67,7 +67,7 @@ def test_other_text_pages_are_read_as_before(tmp_path):
     p = split_pdf(tmp_path / "b.pdf", tmp_path, split=False)
     ex = extract.extract(p)
     assert (ex.text_pages, ex.ocr_pages) == (1, 0) and "[text in embedded image]" in ex.text
-    assert extract.same_as_schema_1(p) and extract.same_as_schema_1(split_pdf(tmp_path / "c.pdf", tmp_path, picture=False))
+    assert extract.same_as_schema(p, 1) and extract.same_as_schema(split_pdf(tmp_path / "c.pdf", tmp_path, picture=False), 1)
     # A short split layer is too little to judge.
     ex = extract.extract(split_pdf(tmp_path / "d.pdf", tmp_path, lines=LINES[:1]))
     assert (ex.text_pages, ex.ocr_pages) == (1, 0)
@@ -104,9 +104,9 @@ def pymupdf_open(path):
     return pymupdf.open(path)
 
 
-def test_a_schema_1_cache_entry_is_taken_over_unless_schema_2_reads_the_file_differently(tmp_path, monkeypatch):
+def test_a_schema_1_cache_entry_is_taken_over_unless_the_file_is_read_differently_since(tmp_path, monkeypatch):
     one = hashlib.sha256(f"extract schema 1; {extract.ocr_models_id()}".encode()).hexdigest()[:16]
-    assert pipeline._earlier_fingerprints()[0] == one
+    assert (one, 1) in pipeline._earlier_fingerprints()
     cache = tmp_path / "cache"
     cache.mkdir()
     note = tmp_path / "note.txt"

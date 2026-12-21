@@ -1,6 +1,7 @@
 """Turn a source file into plain text, on this machine.
 
 - PDF: PyMuPDF text layer. A page with (almost) no text is rendered and OCR'd, and so is a
+  searchable scan's page, whose text layer the page doesn't show (hidden_layer_page), and a
   page whose text layer is split into scraps over a full-page picture (split_layer_page).
   Large images on a text page are OCR'd too, so text inside an embedded
   screenshot isn't lost. Files attached to the PDF are read as well: a PDF
@@ -81,9 +82,13 @@ SNIFF_MAX_BYTES = 64 * 2**20   # an attached file with no usable extension is on
 #
 # 1: the text 0.4.0 yields.
 # 2: a page with a text layer split into scraps over a full-page picture is read by OCR, as a
-#    scanned page (split_layer_page). Nothing else changed: an entry made under 1 is taken over
-#    for a file same_as_schema_1 clears (pipeline._extract_cached).
-EXTRACT_SCHEMA = 2
+#    scanned page (split_layer_page).
+# 3: a searchable scan's page, whose text layer the page doesn't show (the scanner's own OCR,
+#    drawn invisible or under the picture), is read by OCR, as a scanned page, without the
+#    layer (hidden_layer_page).
+# Nothing else changed: an entry made under 1 or 2 is taken over for a file same_as_schema
+# clears (pipeline._extract_cached).
+EXTRACT_SCHEMA = 3
 
 log =logging.getLogger("redact_local.extract")  # the pipeline sends this to the private run.log
 
@@ -645,10 +650,80 @@ def split_layer_page(page, text: str) -> bool:
     return words >= SPLIT_MIN_WORDS and share >= SPLIT_SHORT_SHARE and _covered(page)
 
 
-def same_as_schema_1(p: Path) -> bool:
-    """Whether ``p`` yields the same text under schema 2 as under schema 1: anything but a PDF
-    with a page ``split_layer_page`` picks (or with files attached, which aren't looked into).
-    A cached extraction made under schema 1 is taken over only for these (pipeline)."""
+# A searchable scan: a scanned page that carries the scanner's own OCR as a text layer the page
+# doesn't show, drawn invisible (render mode 3, as most scanners and OCR tools write it) or under
+# the picture. Read as a text page, its words came out twice, from that layer and from OCR of the
+# picture, and every near-duplicate misread became another name. It is read like any scanned page
+# instead: OCR of the whole page at the scan DPI, without the layer. Unless that OCR reads clearly
+# less than the layer (a blank or faint picture, or text the page hides on purpose): then the page
+# is read as before, layer and picture both, so nothing in it goes unread.
+HIDDEN_SHARE = 0.5          # this share of the layer's characters can't be seen...
+HIDDEN_OCR_LETTERS = 0.7    # ...and OCR of the page reads at least this share of the layer's letters
+
+
+def _unrotated_rect(page):
+    """The page's rectangle in the coordinates its text, pictures and drawing log use: those
+    ignore the page's /Rotate, ``page.rect`` doesn't."""
+    return page.rect * page.derotation_matrix
+
+
+def _picture_to_read(page) -> bool:
+    """A picture covers REGION_MIN_SHARE of the page or more, so a text page's OCR reads it."""
+    full = _unrotated_rect(page)
+    area = abs(full.width * full.height) or 1.0
+    for img in page.get_images(full=True):
+        try:
+            rects = page.get_image_rects(img[0])
+        except Exception:
+            continue
+        for rect in rects:
+            rect = rect & full
+            if not rect.is_empty and abs(rect.width * rect.height) / area >= REGION_MIN_SHARE:
+                return True
+    return False
+
+
+def _hidden_chars(page) -> tuple[int, int]:
+    """(characters in the page's text layer, those the page doesn't show): drawn invisible
+    (render mode 3, or fully transparent), or under a picture drawn after them. Spaces aren't
+    counted. The drawing log numbers every text span and picture in the order they are drawn."""
+    import pymupdf
+
+    pictures = [(k, pymupdf.Rect(b)) for k, (kind, b) in enumerate(page.get_bboxlog()) if kind == "fill-image"]
+    total = hidden = 0
+    for span in page.get_texttrace():
+        n = sum(1 for c in span["chars"] if c[0] < 0 or not chr(c[0]).isspace())
+        if not n:
+            continue
+        total += n
+        if span.get("type") == 3 or span.get("opacity", 1.0) == 0:
+            hidden += n
+            continue
+        box, seq = pymupdf.Rect(span["bbox"]), span.get("seqno", -1)
+        area = box.width * box.height
+        for k, rect in pictures:
+            if k > seq and (((box & rect).get_area() >= 0.9 * area) if area > 0 else rect.contains(box.tl)):
+                hidden += n
+                break
+    return total, hidden
+
+
+def hidden_layer_page(page, text: str) -> bool:
+    """True for a text page with a picture OCR would read, whose layer the page mostly doesn't
+    show (a searchable scan): it is OCR'd whole (``_pdf``, ``exhibit``). ``text``: the page's
+    text layer."""
+    if len(text.strip()) < MIN_TEXT_CHARS or not _picture_to_read(page):
+        return False
+    total, hidden = _hidden_chars(page)
+    return total > 0 and hidden >= HIDDEN_SHARE * total
+
+
+def same_as_schema(p: Path, schema: int) -> bool:
+    """Whether ``p`` yields the same text under EXTRACT_SCHEMA as under the earlier ``schema``
+    (1 or 2): anything but a PDF with a page read differently since then (a hidden text layer,
+    ``hidden_layer_page``, from schema 3; a split one, ``split_layer_page``, from schema 2), or
+    with files attached, which aren't looked into. A cached extraction made under ``schema`` is
+    taken over only for these (pipeline)."""
     if p.suffix.lower() != ".pdf":
         return True
     import pymupdf
@@ -661,7 +736,9 @@ def same_as_schema_1(p: Path) -> bool:
                 return False
             for page in doc:
                 text = page.get_text("text", flags=flags) or ""
-                if len(text.strip()) >= MIN_TEXT_CHARS and split_layer_page(page, text):
+                if len(text.strip()) < MIN_TEXT_CHARS:
+                    continue
+                if hidden_layer_page(page, text) or (schema < 2 and split_layer_page(page, text)):
                     return False
     except Exception:
         return False
@@ -684,16 +761,26 @@ def _pdf(src: Path | bytes, depth: int = 0, budget: list[int] | None = None) -> 
             raise SafeError("A PDF is password-protected.")
         ex = Extracted(text="", kind="pdf", pages=doc.page_count)
         parts = []
-        split = 0
+        split = hidden = kept = 0
         for i, page in enumerate(doc, 1):
             text = page.get_text("text", flags=flags) or ""
             chunk = [f"--- page {i} ---"]
+            whole = None
+            # A searchable scan: OCR'd whole at the scan DPI, as the same scan without its layer
+            # would be, and read as a scanned page unless OCR reads clearly less than the layer.
+            if hidden_layer_page(page, text):
+                rgb = _pixmap_to_rgb(page.get_pixmap(dpi=_ocr_dpi(page.rect, PAGE_DPI), alpha=False))
+                layout = ocr_layout(rgb)
+                if _letters(layout.text) >= HIDDEN_OCR_LETTERS * _letters(text):
+                    whole = (rgb, layout)
+                    hidden += 1
+                else:
+                    kept += 1
             # A split layer over a full-page picture: the page is OCR'd whole, and read as a
             # scanned page when that reads it normally. Otherwise it is read as before. At the
             # picture's DPI, not a scan's: schema 1 OCR'd the picture (with the text drawn on
             # it) at REGION_DPI, so the page loses nothing that reading had.
-            whole = None
-            if len(text.strip()) >= MIN_TEXT_CHARS and split_layer_page(page, text):
+            if whole is None and len(text.strip()) >= MIN_TEXT_CHARS and split_layer_page(page, text):
                 rgb = _pixmap_to_rgb(page.get_pixmap(dpi=_ocr_dpi(page.rect, REGION_DPI), alpha=False))
                 layout = ocr_layout(rgb)
                 if _reads_better(text, layout.text):
@@ -733,6 +820,14 @@ def _pdf(src: Path | bytes, depth: int = 0, budget: list[int] | None = None) -> 
                     ex.regions.append(OcrRegion("pdf-page", layout, page=i - 1, size=(rgb.shape[1], rgb.shape[0])))
                 chunk.append("[OCR]\n" + found if found.strip() else "[OCR found no text on this page]")
             parts.append("\n".join(chunk))
+        if hidden:
+            ex.notes.append(f"{hidden} page(s) are scans with a hidden text layer (the scanner's own OCR, which the "
+                            "page doesn't show). They were read once, by OCR, like scanned pages, without that layer, "
+                            "and the redacted copy shows them as pictures.")
+        if kept:
+            ex.notes.append(f"{kept} page(s) have a hidden text layer that OCR of the page reads much less of (a faint "
+                            "or blank picture, or text the page hides). They were read as before: the layer, and OCR "
+                            "of the pictures on them.")
         if split:
             ex.notes.append(f"{split} page(s) have a text layer split into scraps (words broken by spaces the page "
                             "doesn't show) over a full-page picture. They were read by OCR, like scanned pages, and "

@@ -575,8 +575,10 @@ folder Claude reads holds text only; `publish` is the only way they leave the ma
 - **PDF**: pages with a text layer get true redaction: the text under each box is removed,
   not covered, and picture pixels under it are blacked out. Each box is labelled with its
   placeholder. Scanned pages get black boxes from the OCR and are then **flattened to a
-  picture**, so no hidden text survives. So do pages read as scanned pages because their text
-  layer is split into scraps (see below). Attachments, comments, form fields, links,
+  picture**, so no hidden text survives. So do pages read as scanned pages because they are
+  a searchable scan's or their text layer is split into scraps (see below); such a page is
+  also boxed wherever its own text layer holds a redacted value, so a name the scanner read
+  where RapidOCR misread it is still covered. Attachments, comments, form fields, links,
   bookmarks, thumbnails and JavaScript are removed.
 - **Images**: black boxes from the OCR, saved without EXIF or other metadata.
 
@@ -948,8 +950,9 @@ makes every matter read its files again once, and re-opens cleared files whose t
 out differently. Schema 1 is the text 0.4.0 yields, so cache entries written by 0.4.0 are
 taken over as they are instead of being read again (under the default `ocr_models` only:
 0.4.0 read with those). Schema 2 reads a PDF page whose text
-layer is split into scraps over a full-page picture by OCR (below); every other file reads
-as under schema 1, so its schema-1 entry is taken over too and only those PDFs are read again.
+layer is split into scraps over a full-page picture by OCR (below), and schema 3 a searchable
+scan's page (a hidden text layer, below); every other file reads as under schema 1, so its
+schema-1 or schema-2 entry is taken over too and only those PDFs are read again.
 
 The files: `_redact\manifest.json` gains a `sources` map (per source file: SHA-256 of the
 original and of its text, the redacted intervals as text offsets, the intervals that show
@@ -1184,6 +1187,17 @@ venv, so lift it while updating packages).
   page is read as a scanned page: OCR text only, marked `[OCR]` so the OCR rules apply, and
   flattened to a picture in the redacted copy. The review sheet's Files notes say how many
   pages. A split layer with no full-page picture is still read as it is.
+- A **searchable scan** (a scanner's or Acrobat's "searchable PDF") carries the scanner's own
+  OCR as a text layer the page doesn't show: drawn invisible, or under the picture. Its words
+  used to come out twice, from that layer and from OCR of the picture, and every
+  near-duplicate misread became another name in `names.txt`. A page whose layer is mostly
+  hidden (half its characters or more) and that has a picture OCR would read is now read like
+  any scanned page: OCR of the whole page at 300 DPI, marked `[OCR]` so the OCR rules apply,
+  without the layer, and flattened to a picture in the redacted copy. If that OCR reads less
+  than 70% of the layer's letters (a faint or blank picture, or text the page hides), the
+  page is read as before, layer and picture both. The scanner's reading is not compared with
+  RapidOCR's for quality: where the scanner read a name better, only the copy's boxes use it.
+  `exhibit` OCRs such pages as well as boxing their layer.
 - DOCX: everything that holds text is read (see [What gets detected](#what-gets-detected)),
   but not embedded objects (an embedded spreadsheet, a chart's data). Pictures placed in the file
   (a screenshot pasted under a caption) are OCR'd where they sit and marked
@@ -1229,7 +1243,7 @@ placeholder stability across files and reruns, redacted file names, OCR on a ren
 Cyrillic OCR and Cyrillic names (the OCR tests skip when the model isn't installed), the
 OCR model sets (the setting, the cache fingerprint per set, a set that isn't installed or
 whose file differs, and reading, redacting and blacking out with PP-OCRv6 when it is installed),
-PDF text layer and scanned-page fallback, files attached to PDFs (portfolios, paperclips,
+PDF text layer and scanned-page fallback, searchable scans and split text layers read once, files attached to PDFs (portfolios, paperclips,
 nesting, unreadable attachments), EML and DOCX, restore round trips (text and DOCX) and
 court copies, check / where / adopt, the run's own check writing its findings into names.txt, the graded check (one case per noise shape, focused and full review), cleared files (what stays cleared, what re-opens, what a check then hides and shows, `clear`, `status`, the list Claude may read), the OCR cache, its fingerprint and the copies' read-back cache, reruns (the model's cache, kept outputs and copies, call counts showing only what changed is done again, the same matter run with and without the caches and compared, a run on one file checking the matter), the review sheet's possible misses in a focused and a full review, ID-card and listed pages blanked whole, exhibits (text-layer PDF, scanned PDF, image), redacted
 copies (a Word file with the name split across runs and in the header, footer, footnote,

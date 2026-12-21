@@ -690,32 +690,36 @@ def _extractor_fingerprint() -> str:
 # first with the three files checked out with CRLF line endings (git on Windows), then LF.
 # Schema 1 is by definition the text 0.4.0 yields, so a cache entry written under one of
 # these holds exactly what schema 1 would read. Schema 2 reads every file as schema 1 did
-# except a PDF with a split text layer over a full-page picture, so an entry written under one
-# of these, or under schema 1 itself, is taken over (_extract_cached) for any other file
-# instead of the file being read again. Entries written by any other code are not recognized
-# and are read again once. Delete this, and the lines that use it, when EXTRACT_SCHEMA leaves 2.
+# except a PDF with a split text layer over a full-page picture, and schema 3 every file as
+# schema 2 did except a PDF with a searchable scan's page (a hidden text layer). So an entry
+# written under schema 2, schema 1 or one of these is taken over (_extract_cached) for any
+# file today's schema reads the same way, instead of the file being read again. Entries
+# written by any other code are not recognized and are read again once. Delete this, and the
+# lines that use it, when EXTRACT_SCHEMA leaves 3.
 _FINGERPRINTS_0_4_0 = {
     False: ("a551d9558385a0a8", "d1b86ac900ba0222"),
     True: ("aaaedbc463e48899", "71947d87f6bef659"),
 }
 
 
-def _earlier_fingerprints() -> tuple[str, ...]:
-    """Fingerprints of earlier code whose cached extractions may still be good (see above):
-    schema 1's under today's OCR models, then 0.4.0's (default models only). ``_extract_cached``
-    takes one over only for a file ``extract.same_as_schema_1`` clears."""
+def _earlier_fingerprints() -> tuple[tuple[str, int], ...]:
+    """Fingerprints of earlier code whose cached extractions may still be good (see above),
+    each with the schema it read by: schema 2's and schema 1's under today's OCR models, then
+    0.4.0's (default models only). ``_extract_cached`` takes one over only for a file
+    ``extract.same_as_schema`` clears for that schema."""
     import hashlib
 
     from redact_local import extract as ex
 
-    if ex.EXTRACT_SCHEMA != 2:
+    if ex.EXTRACT_SCHEMA != 3:
         return ()
-    # Schema 1's fingerprint names the models (ocr_models_id), so it serves any set.
-    one = hashlib.sha256(f"extract schema 1; {ex.ocr_models_id()}".encode()).hexdigest()[:16]
+    # Schema 1's and 2's fingerprints name the models (ocr_models_id), so they serve any set.
+    earlier = tuple((hashlib.sha256(f"extract schema {n}; {ex.ocr_models_id()}".encode()).hexdigest()[:16], n)
+                    for n in (2, 1))
     # 0.4.0 read with the default models only: under another set its entries are other text.
     if ex.ocr_models() != ocrmodels.DEFAULT:
-        return (one,)
-    return (one, *_FINGERPRINTS_0_4_0[ex.cyrillic_model_path() is not None])
+        return earlier
+    return (*earlier, *((f, 1) for f in _FINGERPRINTS_0_4_0[ex.cyrillic_model_path() is not None]))
 
 
 def _extract_cached(p: Path, cache_dir: Path, fingerprint: str, used: set[str]):
@@ -737,15 +741,15 @@ def _extract_cached(p: Path, cache_dir: Path, fingerprint: str, used: set[str]):
     used.add(key)
     path = cache_dir / f"{key}.pkl"
     if not path.is_file() and fingerprint == _extractor_fingerprint():
-        # Written under schema 1 (by 0.4.0 or later): the same text unless the file is a PDF
-        # schema 2 reads differently, so the entry is renamed to today's key rather than the
-        # file being read (and OCR'd) again.
-        from redact_local.extract import same_as_schema_1
+        # Written under schema 2 or 1 (by 0.4.0 or later): the same text unless the file is a
+        # PDF today's schema reads differently, so the entry is renamed to today's key rather
+        # than the file being read (and OCR'd) again.
+        from redact_local.extract import same_as_schema
 
-        for old in _earlier_fingerprints():
+        for old, schema in _earlier_fingerprints():
             earlier = cache_dir / f"{hashlib.sha256(old.encode() + data).hexdigest()}.pkl"
             if earlier.is_file():
-                if same_as_schema_1(p):
+                if same_as_schema(p, schema):
                     try:
                         earlier.replace(path)
                     except OSError:
