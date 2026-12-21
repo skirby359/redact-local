@@ -605,7 +605,8 @@ an image file are only as good as the OCR, so its copy is also withheld when:
 
 Both settings are in `[defaults]` in `config/profiles.toml` and can be set per profile.
 The console prints how many copies were withheld for each reason. Pictures inside Word
-files and inside PDF pages that have a text layer aren't tested this way (see below).
+files and inside PDF pages read by their text layer aren't tested this way (see below). A
+searchable scan's page is read as a scanned page, so it is tested.
 
 **Look at the pictures.** A copy shows each picture as a picture. Anything in it that OCR
 didn't read as text (handwriting, a signature, a photo, a logo, a picture too small to OCR)
@@ -1197,7 +1198,10 @@ venv, so lift it while updating packages).
   than 70% of the layer's letters (a faint or blank picture, or text the page hides), the
   page is read as before, layer and picture both. The scanner's reading is not compared with
   RapidOCR's for quality: where the scanner read a name better, only the copy's boxes use it.
-  `exhibit` OCRs such pages as well as boxing their layer.
+  Its copy must pass the same checks as any scanned page's (low confidence, unread ink), so a
+  searchable scan with a stamp, a signature or a faint line now gets its copy withheld, where
+  the copy used to be redacted through the layer and kept untested. `exhibit` OCRs such pages
+  as well as boxing their layer.
 - DOCX: everything that holds text is read (see [What gets detected](#what-gets-detected)),
   but not embedded objects (an embedded spreadsheet, a chart's data). Pictures placed in the file
   (a screenshot pasted under a caption) are OCR'd where they sit and marked
