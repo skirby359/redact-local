@@ -224,9 +224,9 @@ def cmd_run(args) -> int:
         print("Read: " + "; ".join(read))
     if pg.get("cyrillic_unread"):
         print(f"WARNING: {_plural(pg['cyrillic_unread'], 'OCR line')} in {_plural(pg['cyrillic_unread_files'], 'file')} "
-              "look like Cyrillic read as Latin letters, and the Cyrillic OCR model isn't installed. Names in them "
-              "may not be caught. Install it (scripts/fetch_ocr_models.py) and rerun, or check those files by hand "
-              "(the review sheet's Files table names them).")
+              "look like Cyrillic misread as Latin letters or left out, and the Cyrillic OCR model isn't installed. "
+              "Names in them may not be caught. Install it (scripts/fetch_ocr_models.py) and rerun, or check those "
+              "files by hand (the review sheet's Files table names them).")
     cats = ", ".join(f"{c} {n}" for c, n in sorted(r["by_category"].items(), key=lambda kv: -kv[1]))
     print(f"Redactions: {r['total']} ({r['distinct_values']} distinct)" + (f": {cats}" if cats else ""))
     if r.get("other_copies"):

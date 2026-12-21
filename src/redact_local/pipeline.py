@@ -49,7 +49,7 @@ from dataclasses import dataclass, field  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 from pathlib import Path  # noqa: E402
 
-from redact_local import __version__, build, copies, names, patterns, review  # noqa: E402
+from redact_local import __version__, build, copies, names, ocrmodels, patterns, review  # noqa: E402
 from redact_local.config import config_dir, load_common_words, load_keep_terms, load_profile, normalize_term  # noqa: E402
 from redact_local.errors import SafeError  # noqa: E402
 from redact_local.placeholders import Registry  # noqa: E402
@@ -636,7 +636,8 @@ def _earlier_fingerprints() -> tuple[str, ...]:
     """Fingerprints of earlier code whose cached extractions are still good (see above)."""
     from redact_local import extract as ex
 
-    if ex.EXTRACT_SCHEMA != 1:
+    # 0.4.0 read with the default models only: under another set its entries are other text.
+    if ex.EXTRACT_SCHEMA != 1 or ex.ocr_models() != ocrmodels.DEFAULT:
         return ()
     return _FINGERPRINTS_0_4_0[ex.cyrillic_model_path() is not None]
 
@@ -768,11 +769,12 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
          make_copies=True, use_cache=True, full_review=False) -> RunResult:
     from redact_local import ledger
     from redact_local.detect import MISSPELLINGS, Engine
-    from redact_local.extract import extract
+    from redact_local.extract import extract, use_ocr_models
 
     cfg = config_dir(config)
     profile = load_profile(profile_name, cfg)
-    log.info("run started: profile=%s model=%s", profile.name, profile.spacy_model)
+    use_ocr_models(profile.ocr_models)
+    log.info("run started: profile=%s model=%s ocr=%s", profile.name, profile.spacy_model, profile.ocr_models)
 
     names_path = private / "names.txt"
     names_created = not names_path.exists()

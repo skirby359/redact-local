@@ -30,6 +30,22 @@ copies = ["docx", "pdf", "image"]
 copy_min_ocr_confidence = 0.80
 copy_max_unread_ink = 0.0002
 
+# The OCR models scanned pages, pictures and screenshots are read with.
+#   "pp-ocrv3"         the models inside rapidocr-onnxruntime: what every run before this
+#                      setting used.
+#   "pp-ocrv6-small"   PP-OCRv6 small. On synthetic scanned car-deal forms and fine print it
+#                      misread or missed about 4% of words where pp-ocrv3 missed 35%, ran
+#                      words together about 20 times less often ("thebuyeragrees"), and took
+#                      about a third less time on CPU. Recommended.
+# pp-ocrv6-small needs RapidOCR 3 and its model files, once, with the venv's python:
+#   pip install -e "<clone>[ocr-v6]"
+#   python scripts/fetch_ocr_models.py --models cyrillic pp-ocrv6-small
+# A run never downloads them, and never falls back to pp-ocrv3 if they are missing.
+# Changing this reads every file again on the next run (OCR included), and files you have
+# cleared reopen where the new models read them differently. README.md, "OCR models", has
+# the measurements.
+ocr_models = "pp-ocrv3"
+
 # The spaCy model that finds person names. Installed in the venv; the tool
 # never downloads it (the network guard would stop it anyway).
 spacy_model = "en_core_web_lg"
