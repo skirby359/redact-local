@@ -1290,6 +1290,11 @@ venv, so lift it while updating packages).
 <venv>/Scripts/python -m pytest -q
 ```
 
+On Linux, install Liberation Sans first (`fonts-liberation` on Debian and Ubuntu), as CI
+does: the tests draw their pictures in Arial, or in Liberation Sans, which has Arial's
+letter widths. In the font Pillow falls back to, OCR reads them with too little confidence
+for their redacted copies to be kept, and the tests that expect a copy fail.
+
 All fixtures are synthetic and generated in code (Quentin Fakerton, Marisol Testwell...).
 The suite covers names.txt roles and variants, the keep list, citations in both profiles,
 placeholder stability across files and reruns, redacted file names, OCR on a rendered PNG,

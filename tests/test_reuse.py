@@ -9,6 +9,7 @@ import hashlib
 import inspect
 import json
 import re
+from pathlib import Path
 
 import pytest
 from conftest import CONFIG, assert_no_secrets, cli, outputs, render_png, run
@@ -16,6 +17,7 @@ from conftest import CONFIG, assert_no_secrets, cli, outputs, render_png, run
 from redact_local import check, copies, detect, extract, ledger, names, patterns, pipeline
 
 NAMES = "Quentin Fakerton => CLIENT\nMarisol Testwell => MANAGER\n"
+MEMO_KEY = str(Path("sub") / "memo.txt")   # as a run keys it: with this system's separator
 LETTER = ("Quentin Fakerton wrote to Marisol Testwell about the lease. Call (206) 555-0142.\n"
           "The zorbleflax account is overdue.\n")
 MEMO = "Memo for Quentin Fakerton about the parking space.\n"
@@ -266,7 +268,7 @@ def test_only_what_changed_is_read_analyzed_and_copied(tmp_path, monkeypatch):
                                        "model_passes_run": 0, "model_passes_reused": 9, "cache": True}
     for key in ("copies", "redactions", "possible_misses", "possible_misses_by_level", "kept", "files", "pages"):
         assert second.summary[key] == first.summary[key], key
-    assert second.reuse["kept"] == {"letter.txt", "form.docx", "shot.png", "sub\\memo.txt"}
+    assert second.reuse["kept"] == {"letter.txt", "form.docx", "shot.png", MEMO_KEY}
     # The kept copies' readings are still cached: the check that follows doesn't OCR them again.
     assert check.run_check(m, CONFIG).copies == 2 and counts() == before
 
@@ -277,7 +279,7 @@ def test_only_what_changed_is_read_analyzed_and_copied(tmp_path, monkeypatch):
     assert counts() == (before[0], before[1] + 1, before[2], before[3] + 1) and made[-1] == "form.docx"
     assert "zorbleflax" not in "\n".join(outputs(m).values()).lower()
     assert "zorbleflax" not in extract.extract(copies_dir / "form.docx").text.lower()
-    assert third.reuse["rewritten"] == {"letter.txt", "form.docx"} and third.reuse["kept"] == {"shot.png", "sub\\memo.txt"}
+    assert third.reuse["rewritten"] == {"letter.txt", "form.docx"} and third.reuse["kept"] == {"shot.png", MEMO_KEY}
     assert {k: v for k, v in stamps().items() if "memo" in k or "shot" in k} \
         == {k: v for k, v in at.items() if "memo" in k or "shot" in k}
     assert third.summary["reuse"]["model_passes_run"] == 0
@@ -288,7 +290,7 @@ def test_only_what_changed_is_read_analyzed_and_copied(tmp_path, monkeypatch):
     (m / "sub" / "memo.txt").write_text(MEMO + "It is the second space.\n", encoding="utf-8")
     fourth = run(m, "strict")
     assert counts() == (before[0] + 2, before[1], before[2] + 3, before[3])       # two texts and one new name part
-    assert (fourth.reuse["new"], fourth.reuse["changed"]) == ({"new.txt"}, {"sub\\memo.txt"})
+    assert (fourth.reuse["new"], fourth.reuse["changed"]) == ({"new.txt"}, {MEMO_KEY})
     assert fourth.reuse["kept"] == {"letter.txt", "form.docx", "shot.png"} and not fourth.reuse["rewritten"]
     # The caches hold what this run used and nothing else.
     cache = m / "_redact" / pipeline.CACHE
@@ -334,7 +336,7 @@ def test_an_output_or_copy_someone_changed_is_written_again(tmp_path):
         res = run(m, "strict")
     finally:
         copies.COPY_SCHEMA = schema
-    assert res.reuse["rewritten"] == {"form.docx", "shot.png"} and res.reuse["kept"] == {"letter.txt", "sub\\memo.txt"}
+    assert res.reuse["rewritten"] == {"form.docx", "shot.png"} and res.reuse["kept"] == {"letter.txt", MEMO_KEY}
     # --no-copies removes the copies, as it always did; the next run makes them again.
     res = run(m, "strict", copies=False)
     assert not copy.exists() and _manifest(m)["sources"]["form.docx"]["copy"] is None
