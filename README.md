@@ -233,8 +233,7 @@ redacted unless you keep them:
   run adds (under a `# NEW on <date>` heading, one per run however many passes it makes):
   redacted until you save the file again.
   The run prints how many are waiting. The tool tells your save from its own by a hash
-  kept in `_redact
-ames.state.json` (placeholders only, no values); its own writes
+  kept in `_redact\names.state.json` (placeholders only, no values); its own writes
   (the run's check, `roles`, `adopt`) don't count as your save.
 - **Other spellings go on their value's line.** When the run's check finds a listed value
   written another way (OCR, capitals, run together), it adds that spelling to the value's
