@@ -90,7 +90,7 @@ SNIFF_MAX_BYTES = 64 * 2**20   # an attached file with no usable extension is on
 #    for a file same_as_schema_1 clears (pipeline._extract_cached).
 # 3: the text of a picture in a Word file ends at a PICTURE_END line. Nothing else changed: an
 #    entry made under 2 is taken over for a file same_as_schema_2 clears, and one made under 1
-#    for a file both clear (same_text_since).
+#    for a file both clear (same_as_schema).
 EXTRACT_SCHEMA = 3
 
 # The lines around text OCR'd from a picture inside a file (see the module's docstring).
@@ -661,7 +661,7 @@ def same_as_schema_1(p: Path) -> bool:
     """Whether ``p`` yields the same text under schema 2 as under schema 1: anything but a PDF
     with a page ``split_layer_page`` picks (or with files attached, which aren't looked into).
     A cached extraction made under schema 1 is taken over only for files this and every later
-    step clear (``same_text_since``)."""
+    step clear (``same_as_schema``)."""
     if p.suffix.lower() != ".pdf":
         return True
     import pymupdf
@@ -714,7 +714,7 @@ def same_as_schema_2(p: Path) -> bool:
     return True
 
 
-def same_text_since(schema: int, p: Path) -> bool:
+def same_as_schema(p: Path, schema: int) -> bool:
     """Whether ``p`` yields today's text under ``schema`` (1 or 2): no step since changed it. A
     cached extraction made under ``schema`` is taken over only then (pipeline._extract_cached)."""
     steps = {1: same_as_schema_1, 2: same_as_schema_2}   # step n: from schema n to n + 1

@@ -119,8 +119,8 @@ def test_schema_3_changes_only_word_files_with_pictures_and_pdfs_with_attached_f
     assert extract.same_as_schema_2(note) and extract.same_as_schema_2(png)
     assert not extract.same_as_schema_2(shot) and not extract.same_as_schema_2(portfolio)
     # Schema 1 to today: both steps.
-    assert extract.same_text_since(1, plain) and not extract.same_text_since(1, shot)
-    assert not extract.same_text_since(1, portfolio) and extract.same_text_since(2, pdf)
+    assert extract.same_as_schema(plain, 1) and not extract.same_as_schema(shot, 1)
+    assert not extract.same_as_schema(portfolio, 1) and extract.same_as_schema(pdf, 2)
 
 
 def test_earlier_cache_entries_are_taken_over_unless_schema_3_reads_the_file_differently(tmp_path, monkeypatch):

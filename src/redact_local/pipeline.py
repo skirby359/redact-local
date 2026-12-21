@@ -693,7 +693,7 @@ def _extractor_fingerprint() -> str:
 # differently (extract.py: schema 2 a PDF with a split text layer over a full-page picture,
 # schema 3 a Word file with pictures), so an entry written under one of these, or under schema
 # 1 or 2 itself, is taken over (_extract_cached) for a file no later schema reads differently
-# (extract.same_text_since) instead of the file being read again. Entries written by any other
+# (extract.same_as_schema) instead of the file being read again. Entries written by any other
 # code are not recognized and are read again once. Delete this, and the lines that use it, when
 # EXTRACT_SCHEMA leaves 3.
 _FINGERPRINTS_0_4_0 = {
@@ -706,7 +706,7 @@ def _earlier_fingerprints() -> tuple[tuple[str, int], ...]:
     """(fingerprint, schema) of earlier code whose cached extractions may still be good (see
     above), newest first: schema 2's and schema 1's under today's OCR models, then 0.4.0's
     (schema 1; default models only). ``_extract_cached`` takes one over only for a file
-    ``extract.same_text_since`` clears for its schema."""
+    ``extract.same_as_schema`` clears for its schema."""
     import hashlib
 
     from redact_local import extract as ex
@@ -744,12 +744,12 @@ def _extract_cached(p: Path, cache_dir: Path, fingerprint: str, used: set[str]):
         # Written by earlier code (0.4.0, schema 1 or 2): the same text unless a later schema
         # reads the file differently, so the entry is renamed to today's key rather than the
         # file being read (and OCR'd) again.
-        from redact_local.extract import same_text_since
+        from redact_local.extract import same_as_schema
 
         for old, schema in _earlier_fingerprints():
             earlier = cache_dir / f"{hashlib.sha256(old.encode() + data).hexdigest()}.pkl"
             if earlier.is_file():
-                if same_text_since(schema, p):
+                if same_as_schema(p, schema):
                     try:
                         earlier.replace(path)
                     except OSError:
