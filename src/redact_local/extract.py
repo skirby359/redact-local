@@ -21,6 +21,11 @@
   the file are OCR'd where they sit, so a screenshot pasted into a Word file is read like
   one on a PDF page.
 
+A picture's text is marked as OCR'd (PICTURE_HEAD), so the OCR rules apply to it
+(detect.ocr_ranges). On a PDF text page the pictures come after the text layer, so their text
+runs to the end of the page; in a Word file typed text goes on after a picture, so its text
+ends at a PICTURE_END line.
+
 Only text comes out. Images are never copied anywhere.
 """
 
@@ -83,7 +88,14 @@ SNIFF_MAX_BYTES = 64 * 2**20   # an attached file with no usable extension is on
 # 2: a page with a text layer split into scraps over a full-page picture is read by OCR, as a
 #    scanned page (split_layer_page). Nothing else changed: an entry made under 1 is taken over
 #    for a file same_as_schema_1 clears (pipeline._extract_cached).
-EXTRACT_SCHEMA = 2
+# 3: the text of a picture in a Word file ends at a PICTURE_END line. Nothing else changed: an
+#    entry made under 2 is taken over for a file same_as_schema_2 clears, and one made under 1
+#    for a file both clear (same_text_since).
+EXTRACT_SCHEMA = 3
+
+# The lines around text OCR'd from a picture inside a file (see the module's docstring).
+PICTURE_HEAD = "[text in embedded image]"
+PICTURE_END = "[end of text in embedded image]"
 
 log =logging.getLogger("redact_local.extract")  # the pipeline sends this to the private run.log
 
@@ -648,7 +660,8 @@ def split_layer_page(page, text: str) -> bool:
 def same_as_schema_1(p: Path) -> bool:
     """Whether ``p`` yields the same text under schema 2 as under schema 1: anything but a PDF
     with a page ``split_layer_page`` picks (or with files attached, which aren't looked into).
-    A cached extraction made under schema 1 is taken over only for these (pipeline)."""
+    A cached extraction made under schema 1 is taken over only for files this and every later
+    step clear (``same_text_since``)."""
     if p.suffix.lower() != ".pdf":
         return True
     import pymupdf
@@ -666,6 +679,46 @@ def same_as_schema_1(p: Path) -> bool:
     except Exception:
         return False
     return True
+
+
+# A relationship to a picture, in any of a Word file's .rels parts (any namespace's "/image").
+_IMAGE_REL = re.compile(rb'Type="[^"]*/image"')
+
+
+def same_as_schema_2(p: Path) -> bool:
+    """Whether ``p`` yields the same text under schema 3 as under schema 2: anything but a Word
+    file with a picture in it (whose text now ends at PICTURE_END) or a PDF with files attached
+    (one may be such a Word file). Whether a picture holds text isn't looked into: any picture
+    counts. A file that can't be looked into counts as changed."""
+    ext = p.suffix.lower()
+    if ext == ".docx":
+        import zipfile
+
+        try:
+            with zipfile.ZipFile(p) as z:
+                for info in z.infolist():
+                    name = info.filename.lower()
+                    if "/media/" in f"/{name}" or (name.endswith(".rels") and _IMAGE_REL.search(z.read(info))):
+                        return False
+        except Exception:
+            return False
+        return True
+    if ext == ".pdf":
+        import pymupdf
+
+        try:
+            with pymupdf.open(p) as doc:
+                return not doc.needs_pass and not _attached_files(doc)
+        except Exception:
+            return False
+    return True
+
+
+def same_text_since(schema: int, p: Path) -> bool:
+    """Whether ``p`` yields today's text under ``schema`` (1 or 2): no step since changed it. A
+    cached extraction made under ``schema`` is taken over only then (pipeline._extract_cached)."""
+    steps = {1: same_as_schema_1, 2: same_as_schema_2}   # step n: from schema n to n + 1
+    return all(steps[n](p) for n in range(schema, EXTRACT_SCHEMA))
 
 
 def _pdf(src: Path | bytes, depth: int = 0, budget: list[int] | None = None) -> Extracted:
@@ -720,7 +773,7 @@ def _pdf(src: Path | bytes, depth: int = 0, budget: list[int] | None = None) -> 
                                                         size=(rgb.shape[1], rgb.shape[0])))
                         if found.strip():
                             ex.ocr_regions += 1
-                            chunk.append("[text in embedded image]\n" + found)
+                            chunk.append(f"{PICTURE_HEAD}\n{found}")
             else:
                 ex.ocr_pages += 1
                 if whole is None:
@@ -961,6 +1014,11 @@ _VML_IMAGEDATA = "{urn:schemas-microsoft-com:vml}imagedata"
 _REL_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 
 
+def _marked(text: str) -> str:
+    """A Word picture's text, between its PICTURE_HEAD and PICTURE_END lines."""
+    return f"{PICTURE_HEAD}\n{text}\n{PICTURE_END}"
+
+
 class _DocxPictures:
     """OCR for the pictures placed in a Word file. Each distinct picture is read once."""
 
@@ -988,7 +1046,7 @@ class _DocxPictures:
             key, text = self.read(part, rid)
             if text and key not in here:
                 here.add(key)
-                out.append("[text in embedded image]\n" + text)
+                out.append(_marked(text))
         return out
 
     def read(self, part, rid: str) -> tuple[bytes, str]:
@@ -1122,7 +1180,7 @@ def _docx(src: Path | bytes) -> Extracted:
             if rel.reltype == RT.IMAGE and (id(part), rid) not in pictures.placed:
                 _key, text = pictures.read(part, rid)
                 if text:
-                    out.append("[text in embedded image]\n" + text)
+                    out.append(_marked(text))
     ex.text = "\n".join(out)
     if ex.images_unread:
         ex.notes.append(

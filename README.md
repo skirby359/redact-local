@@ -450,8 +450,8 @@ either end comes off. In typed text, a "name" made only of one- or two-letter lo
 ("de", "la el"), which a PDF text layer that splits its words apart produces, is dropped too.
 A first name that is also a word ("Miles", "Will") is the word right after a number ("60,000 Miles").
 
-**OCR'd text** (photos, scanned pages) gets three more rules, because handwriting and
-photographed forms defeat exact matching:
+**OCR'd text** (photos, scanned pages, and pictures inside Word files and on PDF text pages)
+gets three more rules, because handwriting and photographed forms defeat exact matching:
 
 - A form field with a label in capitals ("NAME", "CUSTOMER", "ADDRESS", "STREET") has the
   rest of its line redacted, as a person or an address. Anywhere, a label with a colon
@@ -948,8 +948,16 @@ makes every matter read its files again once, and re-opens cleared files whose t
 out differently. Schema 1 is the text 0.4.0 yields, so cache entries written by 0.4.0 are
 taken over as they are instead of being read again (under the default `ocr_models` only:
 0.4.0 read with those). Schema 2 reads a PDF page whose text
-layer is split into scraps over a full-page picture by OCR (below); every other file reads
-as under schema 1, so its schema-1 entry is taken over too and only those PDFs are read again.
+layer is split into scraps over a full-page picture by OCR (below). Schema 3 ends the text read
+from each picture in a Word file with an `[end of text in embedded image]` line, so the OCR
+rules stop where the typed text resumes (below). Every other file reads as before, so its
+entry from 0.4.0 or schema 1 or 2 is taken over and only the files a later schema reads
+differently are read again: under schema 3, Word files with any picture in them and PDFs with
+attached files (one may be such a Word file). A cleared Word file whose pictures held text
+re-opens as read differently. With the OCR rules, picture text can also lose a little
+redaction: a one- or two-letter lower-case word at either end of a name the model found
+("lily wu") is taken for OCR noise, as on a scanned page. A cleared file where that happens
+(a Word file or a PDF with such a picture) re-opens as less redacted.
 
 The files: `_redact\manifest.json` gains a `sources` map (per source file: SHA-256 of the
 original and of its text, the redacted intervals as text offsets, the intervals that show
@@ -1186,13 +1194,16 @@ venv, so lift it while updating packages).
   pages. A split layer with no full-page picture is still read as it is.
 - DOCX: everything that holds text is read (see [What gets detected](#what-gets-detected)),
   but not embedded objects (an embedded spreadsheet, a chart's data). Pictures placed in the file
-  (a screenshot pasted under a caption) are OCR'd where they sit and marked
-  `[text in embedded image]`; pictures smaller than a line of text are skipped. A picture in
+  (a screenshot pasted under a caption) are OCR'd where they sit, from a
+  `[text in embedded image]` line to an `[end of text in embedded image]` line; pictures
+  smaller than a line of text are skipped. A picture in
   an old vector format (EMF, WMF) is read only where the imaging library can render it,
   which is on Windows. One that can't be opened is counted, the run prints how many, and
   the review sheet's Files table names the file: its text isn't in the output, so check
-  that file by hand. Text read from a picture gets the ordinary rules, not the extra ones
-  for scanned pages (form labels, names the OCR misspelled).
+  that file by hand. Text read from a picture gets the OCR rules for scanned pages (form
+  labels, names the OCR misspelled), and the typed text after it doesn't. The same holds for
+  a picture on a PDF text page: it is read after the page's text layer, so its text runs to
+  the end of the page and needs no end line.
 - Licence plates are found only beside a label. A plate in a column of a form whose header
   row lists several labels ("COLOR LICENSE NO. MILEAGE") can't be tied to its column.
 - Email display names: a person's name made of business words ("Rose Law") is left to the

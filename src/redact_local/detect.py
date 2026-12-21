@@ -38,6 +38,7 @@ from redact_local.config import (  # noqa: E402
     Profile, flexible_term_body, flexible_term_regex, normalize_term, term_is_case_sensitive,
 )
 from redact_local.errors import SafeError  # noqa: E402
+from redact_local.extract import PICTURE_END, PICTURE_HEAD  # noqa: E402
 
 for _name in ("presidio-analyzer", "presidio-anonymizer", "spacy", "decision_process"):
     logging.getLogger(_name).setLevel(logging.ERROR)
@@ -94,6 +95,11 @@ _CHUNK = 100_000
 _POSSESSIVE = re.compile(r"(?<![^\W\d_])([A-Z][^\W\d_]+(?:-[A-Z][^\W\d_]+)?)['’]s(?![^\W\d_])")
 _IRREGULAR_PLURALS = {"children": "child", "women": "woman", "men": "man", "people": "person"}
 _OCR_MARK = re.compile(r"^\[OCR\]\n", re.M)
+# Text OCR'd from a picture on a PDF text page or in a Word file, and where it can end: its end
+# marker (a Word file goes on with typed text), the next picture, PDF page or attached file (a
+# PDF page's pictures come after its text layer), or the end.
+_PICTURE_MARK = re.compile("^" + re.escape(PICTURE_HEAD) + r"\n", re.M)
+_PICTURE_ENDS = ("\n" + PICTURE_END, "\n" + PICTURE_HEAD, "\n--- page ", "\n--- attached file ")
 _WORD = re.compile(r"[^\W\d_]+")
 _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])")
 # A word in capitals, three letters or more ("EXAMPLE", "O'BRIEN"): not "WA", "LLC" is fine.
@@ -432,12 +438,24 @@ def cyrillic_names(text: str) -> list[tuple[int, int]]:
 
 
 def ocr_ranges(text: str) -> list[tuple[int, int]]:
-    """Where the OCR'd text is: from each "[OCR]" line to the next page break or the end."""
+    """Where the OCR'd text is, in order: from each "[OCR]" line to the next page break or the
+    end, and from each line that heads a picture's text (``extract.PICTURE_HEAD``) to the first
+    of ``_PICTURE_ENDS`` after it."""
     out = []
     for m in _OCR_MARK.finditer(text):
         nxt = text.find("\n--- page ", m.end())
         out.append((m.end(), len(text) if nxt < 0 else nxt))
-    return out
+    for m in _PICTURE_MARK.finditer(text):
+        ends = [e for e in (text.find(s, m.end()) for s in _PICTURE_ENDS) if e >= 0]
+        out.append((m.end(), min(ends, default=len(text))))
+    # A PDF's last scanned page runs on over its attached files, which can hold pictures: one range.
+    merged: list[tuple[int, int]] = []
+    for a, b in sorted(out):
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
 
 
 def _edit_distance(a: str, b: str, limit: int) -> int:
