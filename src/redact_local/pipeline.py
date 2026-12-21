@@ -49,7 +49,7 @@ from dataclasses import dataclass, field  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 from pathlib import Path  # noqa: E402
 
-from redact_local import __version__, build, copies, names, patterns, review  # noqa: E402
+from redact_local import __version__, build, copies, names, ocrmodels, patterns, review  # noqa: E402
 from redact_local.config import config_dir, load_common_words, load_keep_terms, load_profile, normalize_term  # noqa: E402
 from redact_local.errors import SafeError  # noqa: E402
 from redact_local.placeholders import Registry  # noqa: E402
@@ -702,15 +702,19 @@ _FINGERPRINTS_0_4_0 = {
 
 def _earlier_fingerprints() -> tuple[str, ...]:
     """Fingerprints of earlier code whose cached extractions may still be good (see above):
-    schema 1's under today's OCR models, then 0.4.0's. ``_extract_cached`` takes one over only
-    for a file ``extract.same_as_schema_1`` clears."""
+    schema 1's under today's OCR models, then 0.4.0's (default models only). ``_extract_cached``
+    takes one over only for a file ``extract.same_as_schema_1`` clears."""
     import hashlib
 
     from redact_local import extract as ex
 
     if ex.EXTRACT_SCHEMA != 2:
         return ()
+    # Schema 1's fingerprint names the models (ocr_models_id), so it serves any set.
     one = hashlib.sha256(f"extract schema 1; {ex.ocr_models_id()}".encode()).hexdigest()[:16]
+    # 0.4.0 read with the default models only: under another set its entries are other text.
+    if ex.ocr_models() != ocrmodels.DEFAULT:
+        return (one,)
     return (one, *_FINGERPRINTS_0_4_0[ex.cyrillic_model_path() is not None])
 
 
@@ -847,11 +851,12 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
          make_copies=True, use_cache=True, full_review=False, blocks=None) -> RunResult:
     from redact_local import ledger
     from redact_local.detect import MISSPELLINGS, Engine
-    from redact_local.extract import extract
+    from redact_local.extract import extract, use_ocr_models
 
     cfg = config_dir(config)
     profile = load_profile(profile_name, cfg)
-    log.info("run started: profile=%s model=%s", profile.name, profile.spacy_model)
+    use_ocr_models(profile.ocr_models)
+    log.info("run started: profile=%s model=%s ocr=%s", profile.name, profile.spacy_model, profile.ocr_models)
 
     names_path = private / "names.txt"
     names_created = not names_path.exists()

@@ -25,7 +25,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from redact_local.config import config_dir, load_court_filing
+from redact_local.config import config_dir, default_ocr_models, load_court_filing
 from redact_local.errors import SafeError
 from redact_local.pipeline import PRIVATE, matter_paths
 from redact_local.placeholders import Registry
@@ -155,6 +155,9 @@ def make_exhibit(original, matter=None, config=None) -> ExhibitResult:
     if not (matter / PRIVATE).is_dir():
         raise SafeError("No matter folder found for that file. Pass --matter <folder>.")
     rules = load_court_filing(config_dir(config))
+    from redact_local.extract import use_ocr_models
+
+    use_ocr_models(default_ocr_models(config_dir(config)))
     finder = _Finder(_known_values(matter, rules.last4 | rules.withhold), rules.last4, rules.withhold)
     out_dir = matter / PRIVATE / COURT_DIR
     out_dir.mkdir(parents=True, exist_ok=True)

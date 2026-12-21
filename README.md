@@ -52,6 +52,66 @@ saves it in `<venv>/share/redact-local/models` (`REDACT_LOCAL_MODELS` overrides 
 folder). Runs never download it: the network guard stays on. Without it, a run counts the
 lines that look like misread Cyrillic and warns you to check those files by hand.
 
+### OCR models
+
+`ocr_models` in `config/profiles.toml` picks the models that read scanned pages, pictures
+in Word files and screenshots:
+
+| `ocr_models` | Runs on | Model files | |
+|---|---|---|---|
+| `"pp-ocrv3"` (default) | rapidocr-onnxruntime | inside the package | what every run before this setting used |
+| `"pp-ocrv6-small"` | RapidOCR 3 | 31 MB, fetched once | recommended |
+
+To switch:
+
+```
+<venv>/Scripts/python -m pip install -e ".[ocr-v6]"
+<venv>/Scripts/python scripts/fetch_ocr_models.py --models cyrillic pp-ocrv6-small
+```
+
+then set `ocr_models = "pp-ocrv6-small"` under `[defaults]`. The files come from the
+RapidOCR project's model repository on ModelScope (tag v3.10.0), are checked against
+SHA256 values pinned in `src/redact_local/ocrmodels.py` when downloaded, and again when a
+run loads them. A run never downloads them. If a file is missing or differs, the run stops
+before reading anything and says what to fetch: it never falls back to pp-ocrv3, which
+would read the files differently. The models are Apache-2.0 (PaddleOCR,
+converted by RapidOCR). The `ocr-v6` extra adds `rapidocr` 3.x and `opencv-python-headless`
+beside the `opencv-python` that rapidocr-onnxruntime brings. Both provide `cv2`; keep them
+at the same version.
+
+Changing `ocr_models` reads every file again on the next run, OCR included (the text cache
+is keyed by the models), and files you have cleared re-open where the new models read them
+differently.
+
+**PP-OCRv6 has no Cyrillic letters.** It doesn't misread a Cyrillic word as lookalike
+Latin, as PP-OCRv3 does: it drops it, leaving the spaces and punctuation around it. A line
+that comes out like that is re-read with the East Slavic model (fetch `cyrillic` with the
+set), and counted as unread Cyrillic with the usual warning if that model isn't installed.
+
+What the sets read differently was measured on synthetic pages: three car-deal forms
+(6–7 pt labels over typed values, then fine print), two pages of 6–7 pt two-column fine
+print, a letter and an itemization table. Each was rendered at 300 DPI and degraded nine
+ways: clean, scanned at 200, 150 and 100 DPI, blurred, skewed 2°, faint, fax quality
+(200×100 DPI, black and white) and phone-photo quality (150 DPI, blur, noise, JPEG). That
+makes 63 pages and 60,003 words. Every word was compared with the known text.
+
+| | pp-ocrv3 | pp-ocrv6-small |
+|---|---|---|
+| Words missed or misread | 35% | 4.4% |
+| Words run together ("thebuyeragrees") | 2,220 | 98 |
+| OCR words that aren't in the text | 6,436 | 2,195 |
+| ... of them capitalized, the shape spaCy takes for a name | 759 | 189 |
+| Pages with a line under 0.80 confidence (its copy withheld) | 55 of 63 | 11 of 63 |
+| Seconds per page, CPU (7 of the pages) | 12.2 | 8.2 |
+
+Fax-quality pages stay hard (pp-ocrv6-small misses 31% of their words). Without them
+pp-ocrv6-small misses 1% of words, against 30% for pp-ocrv3. The times are the faster of
+two reads of each page on a 12-thread CPU that other programs were also using; they
+compare the sets, not machines. PP-OCRv6 medium and tiny were measured too and aren't
+offered: medium missed up to 37% of the words on blurred, faint and phone-photo forms,
+where small missed at most 7%, and took four times as long; tiny misread twice as many
+words as small. The measurement scripts are in `scripts/ocr_bench/`.
+
 `install_skill.py` writes `skill/SKILL.md` from the template with your venv's Python path
 and links it into `~/.claude/skills/redact-local` (a junction on Windows, a symlink
 elsewhere; `--copy` to copy instead). Start a new Claude Code session and `/redact-local`
@@ -882,10 +942,12 @@ new output.
 used to be dropped with every new version of the tool, so an upgrade re-read every scan
 and could hand you different OCR text. It is now keyed by `EXTRACT_SCHEMA`, a number in
 `extract.py` that is raised on purpose when a change makes files yield different text, and
-by the OCR models (the `rapidocr-onnxruntime` version and the Cyrillic model). Raising it
+by the OCR models (the `rapidocr-onnxruntime` version and the Cyrillic model; for another
+`ocr_models` set, the RapidOCR 3 version and the set's files). Raising it
 makes every matter read its files again once, and re-opens cleared files whose text came
 out differently. Schema 1 is the text 0.4.0 yields, so cache entries written by 0.4.0 are
-taken over as they are instead of being read again. Schema 2 reads a PDF page whose text
+taken over as they are instead of being read again (under the default `ocr_models` only:
+0.4.0 read with those). Schema 2 reads a PDF page whose text
 layer is split into scraps over a full-page picture by OCR (below); every other file reads
 as under schema 1, so its schema-1 entry is taken over too and only those PDFs are read again.
 
@@ -1149,7 +1211,9 @@ venv, so lift it while updating packages).
   start of a sentence with no surname or patronymic ending and not on the first-name list
   ("Петров ответил") can be left in, and so can names in ALL CAPS. Put the person in
   names.txt. Without the East Slavic OCR model, Cyrillic in images isn't read at all (the
-  run warns). Cyrillic OCR in ALL CAPS can look like plain Latin and isn't re-read.
+  run warns). Cyrillic OCR in ALL CAPS can look like plain Latin and isn't re-read. With
+  `ocr_models = "pp-ocrv6-small"` a Cyrillic word in a mostly Latin line can be dropped
+  without a trace (PP-OCRv6 has no Cyrillic letters; only lines with a gap are re-read).
   Other scripts (Greek, Arabic, Hebrew, Chinese names) have no rules.
 
 ## Tests
@@ -1162,7 +1226,9 @@ venv, so lift it while updating packages).
 All fixtures are synthetic and generated in code (Quentin Fakerton, Marisol Testwell...).
 The suite covers names.txt roles and variants, the keep list, citations in both profiles,
 placeholder stability across files and reruns, redacted file names, OCR on a rendered PNG,
-Cyrillic OCR and Cyrillic names (the OCR tests skip when the model isn't installed),
+Cyrillic OCR and Cyrillic names (the OCR tests skip when the model isn't installed), the
+OCR model sets (the setting, the cache fingerprint per set, a set that isn't installed or
+whose file differs, and reading, redacting and blacking out with PP-OCRv6 when it is installed),
 PDF text layer and scanned-page fallback, files attached to PDFs (portfolios, paperclips,
 nesting, unreadable attachments), EML and DOCX, restore round trips (text and DOCX) and
 court copies, check / where / adopt, the run's own check writing its findings into names.txt, the graded check (one case per noise shape, focused and full review), cleared files (what stays cleared, what re-opens, what a check then hides and shows, `clear`, `status`, the list Claude may read), the OCR cache, its fingerprint and the copies' read-back cache, reruns (the model's cache, kept outputs and copies, call counts showing only what changed is done again, the same matter run with and without the caches and compared, a run on one file checking the matter), the review sheet's possible misses in a focused and a full review, ID-card and listed pages blanked whole, exhibits (text-layer PDF, scanned PDF, image), redacted
@@ -1179,6 +1245,7 @@ src/redact_local/
   cli.py          entry point; routes library output to the private run.log
   netguard.py     in-process network block
   extract.py      PDF / image / text / EML / DOCX → text (and where OCR read it)
+  ocrmodels.py    the OCR model sets profiles.toml can name, with their files' pinned SHA256s
   docxml.py       Word internals shared by extract and copies (paragraph text, tracked changes)
   copies.py       redacted copies in the original format, metadata scrub, read-back
   detect.py       Presidio + spaCy + names.txt + regexes; keep list; citations; misses
@@ -1197,7 +1264,7 @@ src/redact_local/
   pipeline.py     ties a run together
 config/           keep.txt, keep-court-records.txt, profiles.toml, common-words.txt
 skill/            SKILL.template.md (SKILL.md is generated by scripts/install_skill.py)
-scripts/          install_skill.py, fetch_ocr_models.py
+scripts/          install_skill.py, fetch_ocr_models.py; ocr_bench/ (the OCR model comparison)
 tests/            pytest, synthetic fixtures only
 ```
 

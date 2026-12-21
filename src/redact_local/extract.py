@@ -6,8 +6,11 @@
   screenshot isn't lost. Files attached to the PDF are read as well: a PDF
   Portfolio is just a cover page plus these, and a page can carry a paperclip
   attachment.
-- PNG/JPG/WEBP/BMP/TIFF/GIF: RapidOCR (ONNX models bundled in the package).
-  Its default model reads Latin and Chinese script only: Cyrillic comes out as
+- PNG/JPG/WEBP/BMP/TIFF/GIF: RapidOCR, with the models the profile's ``ocr_models``
+  names (ocrmodels.py): the PP-OCRv3 models inside rapidocr-onnxruntime by default, or
+  PP-OCRv6 on RapidOCR 3. A set whose files or engine aren't installed stops the run; it
+  never falls back to another set, which would read the files differently.
+  The default model reads Latin and Chinese script only: Cyrillic comes out as
   lookalike Latin ("npoeKToB" for "проектов"). Lines that look like that are
   re-read with the East Slavic model if scripts/fetch_ocr_models.py installed it,
   and counted as unread Cyrillic (flagged for a manual check) if not.
@@ -39,6 +42,7 @@ from email import policy  # noqa: E402
 from html.parser import HTMLParser  # noqa: E402
 from pathlib import Path  # noqa: E402
 
+from redact_local import ocrmodels  # noqa: E402
 from redact_local.errors import SafeError  # noqa: E402
 from redact_local.textnorm import normalize_text  # noqa: E402
 
@@ -173,35 +177,140 @@ def cyrillic_model_path() -> Path | None:
     return p if p.is_file() else None
 
 
-_RAPIDOCR_VERSION: str | None = None
+_VERSIONS: dict[str, str] = {}
+_MODELS = ocrmodels.DEFAULT   # the model set OCR uses: the profile's ocr_models (use_ocr_models)
 
 
-def ocr_models_id() -> str:
-    """What identifies the OCR models, for the extraction cache's fingerprint: the
-    rapidocr-onnxruntime version (its detection and recognition models ship inside the
-    package) and the Cyrillic model's file name, or "none" when it isn't installed. Read
-    from the package's metadata: nothing is imported."""
-    global _RAPIDOCR_VERSION
-    if _RAPIDOCR_VERSION is None:
+def use_ocr_models(name: str) -> None:
+    """Read with the model set ``name`` (a key of ocrmodels.SETS) from now on, and check now
+    that it is installed: a run stops before it reads anything rather than failing file by
+    file. The pipeline calls this with the profile's ``ocr_models``."""
+    global _MODELS, _OCR
+    if name not in ocrmodels.SETS:
+        raise SafeError("Unknown OCR model set in profiles.toml (ocr_models).")
+    models = ocrmodels.SETS[name]
+    if not models.bundled:
+        _model_files(models)
+        import importlib.util
+
+        if importlib.util.find_spec("rapidocr") is None:
+            raise SafeError(_NO_RAPIDOCR3.format(name=name))
+    if name != _MODELS:
+        _MODELS, _OCR = name, None
+
+
+def ocr_models() -> str:
+    return _MODELS
+
+
+def _version(package: str) -> str:
+    if package not in _VERSIONS:
         from importlib import metadata
 
         try:
-            _RAPIDOCR_VERSION = metadata.version("rapidocr-onnxruntime")
+            _VERSIONS[package] = metadata.version(package)
         except metadata.PackageNotFoundError:
-            _RAPIDOCR_VERSION = "unknown"
+            _VERSIONS[package] = "unknown"
+    return _VERSIONS[package]
+
+
+def ocr_models_id() -> str:
+    """What identifies the OCR models, for the extraction cache's fingerprint. For the
+    default set, the rapidocr-onnxruntime version (its detection and recognition models ship
+    inside the package) and the Cyrillic model's file name, or "none" when it isn't
+    installed: exactly what 0.4.0 used, so its cache stays good. For another set, the
+    RapidOCR 3 version, the set's name and its files' pinned SHA256s. Read from package
+    metadata: nothing is imported."""
     cyr = cyrillic_model_path()
-    return f"rapidocr-onnxruntime {_RAPIDOCR_VERSION}; cyrillic {cyr.name if cyr else 'none'}"
+    cyrillic = f"cyrillic {cyr.name if cyr else 'none'}"
+    models = ocrmodels.SETS[_MODELS]
+    if models.bundled:
+        return f"rapidocr-onnxruntime {_version('rapidocr-onnxruntime')}; {cyrillic}"
+    files = " ".join(f.sha256[:16] for f in models.files)
+    return f"rapidocr {_version('rapidocr')}; {models.name} {files}; {cyrillic}"
 
 
 def _ocr_engine():
+    """The OCR engine for the current model set: called with a BGR array, it returns
+    ``([(box, text, score), ...], seconds)`` as rapidocr-onnxruntime does."""
     global _OCR
     if _OCR is None:
-        from rapidocr_onnxruntime import RapidOCR
+        models = ocrmodels.SETS[_MODELS]
+        if models.bundled:
+            from rapidocr_onnxruntime import RapidOCR
 
-        engine = RapidOCR()
-        engine.text_recognizer = _ScriptAwareRecognizer(engine.text_recognizer, _cyrillic_recognizer())
-        _OCR = engine
+            engine = RapidOCR()
+            engine.text_recognizer = _ScriptAwareRecognizer(engine.text_recognizer, _cyrillic_recognizer())
+            _OCR = engine
+        else:
+            _OCR = _RapidOCR3(models, _model_files(models), _cyrillic_recognizer())
     return _OCR
+
+
+_NO_RAPIDOCR3 = ("The OCR models the profile names ({name}) run on RapidOCR 3, which is not installed: "
+                 "pip install -e \"<clone>[ocr-v6]\" with the venv's python, or set ocr_models back to "
+                 "\"pp-ocrv3\" in profiles.toml.")
+_VERIFIED: dict[tuple[str, str], dict[str, Path]] = {}   # (set, models folder) -> its files, checked once
+
+
+def _model_files(models) -> dict[str, Path]:
+    """The set's files in the models folder, each checked against its pinned SHA256 (once
+    per process). A file that is missing or different stops the run: reading with other
+    models would give other text, and the cache would take it for this set's."""
+    key = (models.name, str(models_dir()))
+    if key in _VERIFIED:
+        return _VERIFIED[key]
+    out = {}
+    for role, f in (("det", models.det), ("rec", models.rec), ("cls", models.cls)):
+        p = models_dir() / f.name
+        ok = p.is_file() and p.stat().st_size == f.size
+        if ok:
+            h = hashlib.sha256()
+            with p.open("rb") as fh:
+                for block in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(block)
+            ok = h.hexdigest() == f.sha256
+        if not ok:
+            raise SafeError(f"The OCR models the profile names ({models.name}) are not installed, or a file differs "
+                            f"from the one pinned. Run scripts/fetch_ocr_models.py --models {models.name} with the "
+                            "venv's python, or set ocr_models back to \"pp-ocrv3\" in profiles.toml.")
+        out[role] = p
+    _VERIFIED[key] = out
+    return out
+
+
+class _RapidOCR3:
+    """RapidOCR 3 with one set's model files, called like rapidocr-onnxruntime's engine.
+
+    Pages are not shrunk (RapidOCR 3 would cut a 300 DPI page to 2000 pixels; the pipeline
+    already caps renders at MAX_OCR_SIDE), and its logging is kept to errors, which never
+    hold document text."""
+
+    def __init__(self, models, files: dict[str, Path], cyrillic):
+        try:
+            from rapidocr import OCRVersion, RapidOCR
+        except ImportError:
+            raise SafeError(_NO_RAPIDOCR3.format(name=models.name)) from None
+        version = OCRVersion(models.ocr_version)
+        self.engine = RapidOCR(params={
+            "Global.log_level": "error",
+            "Global.text_score": _MIN_SCORE,
+            "Global.max_side_len": MAX_OCR_SIDE,
+            "Det.model_path": str(files["det"]),
+            "Det.ocr_version": version,
+            "Rec.model_path": str(files["rec"]),
+            "Rec.ocr_version": version,
+            "Cls.model_path": str(files["cls"]),
+        })
+        base = self.engine._load_rec_model()   # built now, so the wrapper below is the one used
+        self.engine.text_rec = _ScriptAwareRecognizer3(base, cyrillic)
+
+    def __call__(self, bgr):
+        out = self.engine(bgr)
+        if not getattr(out, "txts", None):
+            return [], 0.0
+        boxes = [[[float(x), float(y)] for x, y in box] for box in out.boxes]
+        return [[b, t, float(s)] for b, t, s in zip(boxes, out.txts, out.scores)], float(out.elapse)
 
 
 def _cyrillic_recognizer():
@@ -300,8 +409,13 @@ class _ScriptAwareRecognizer:
 
     def __call__(self, crops):
         res, elapse = self.base(crops)
-        res = [list(r) for r in res]
-        suspects = [i for i, (text, _score) in enumerate(res) if misread_cyrillic(text)]
+        return self.recheck(crops, [list(r) for r in res], elapse)
+
+    def suspect(self, text: str) -> bool:
+        return misread_cyrillic(text)
+
+    def recheck(self, crops, res, elapse):
+        suspects = [i for i, (text, _score) in enumerate(res) if self.suspect(text)]
         if not suspects:
             return res, elapse
         if self.cyrillic is None:
@@ -326,6 +440,34 @@ class _ScriptAwareRecognizer:
                 res[i] = [_merge(res[i][0], text), score]
                 n += 1
         return n, elapse
+
+
+def dropped_letters(text: str) -> bool:
+    """True if an OCR line from PP-OCRv6 looks like it held letters the model has no
+    characters for. PP-OCRv6 has no Cyrillic: it reads a Cyrillic word as nothing, leaving
+    the spaces and punctuation around it ("    ", ",    .", ":  "), with high confidence.
+    On English it puts two spaces together only in lines it can't read at all."""
+    return bool(text) and (not text.strip() or "  " in text)
+
+
+class _ScriptAwareRecognizer3(_ScriptAwareRecognizer):
+    """The same, around RapidOCR 3's recognizer, which takes a TextRecInput and returns a
+    TextRecOutput. The Cyrillic model still runs on rapidocr-onnxruntime's recognizer. A line
+    is also re-read when PP-OCRv6 seems to have dropped its letters (``dropped_letters``):
+    otherwise a Cyrillic name would leave no trace in the text, nor a box to black out."""
+
+    def suspect(self, text: str) -> bool:
+        return misread_cyrillic(text) or dropped_letters(text)
+
+    def __call__(self, args):
+        out = self.base(args)
+        if out.txts is None:
+            return out
+        crops = [args.img] if not isinstance(args.img, list) else args.img
+        res, _elapse = self.recheck(crops, [[t, s] for t, s in zip(out.txts, out.scores)], 0.0)
+        out.txts = tuple(t for t, _s in res)
+        out.scores = tuple(float(s) for _t, s in res)
+        return out
 
 
 def ocr_layout(rgb) -> OcrLayout:
@@ -1043,7 +1185,7 @@ def extract(path: Path) -> Extracted:
         ex.notes.append(f"{ex.cyrillic_lines} OCR line(s) re-read with the Cyrillic model.")
     if ex.cyrillic_unread:
         ex.notes.append(
-            f"{ex.cyrillic_unread} OCR line(s) look like Cyrillic read as Latin letters. The Cyrillic OCR model "
-            "isn't installed, so names in them may not be caught: check this file by hand, or run "
-            "scripts/fetch_ocr_models.py and rerun.")
+            f"{ex.cyrillic_unread} OCR line(s) look like Cyrillic misread as Latin letters or left out. The "
+            "Cyrillic OCR model isn't installed, so names in them may not be caught: check this file by hand, "
+            "or run scripts/fetch_ocr_models.py and rerun.")
     return ex

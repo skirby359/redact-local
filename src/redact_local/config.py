@@ -8,6 +8,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from redact_local import ocrmodels
 from redact_local.errors import UsageError
 
 # src/redact_local/config.py -> repo root -> config/
@@ -64,6 +65,8 @@ class Profile:
     # line each and don't hold up exit code 5, publish or the run's own fixes). Detection is
     # the same either way.
     review: str = "full"
+    # The OCR models scanned pages and pictures are read with (ocrmodels.SETS).
+    ocr_models: str = ocrmodels.DEFAULT
 
 
 def config_dir(override: str | os.PathLike | None = None) -> Path:
@@ -113,6 +116,7 @@ def load_profile(name: str, cfg: Path) -> Profile:
     review = str(merged.get("review", "full")).lower()
     if review not in REVIEW_MODES:
         raise UsageError("profiles.toml: 'review' takes \"focused\" or \"full\".")
+    ocr = _ocr_models(merged)
 
     return Profile(
         name=name,
@@ -139,7 +143,21 @@ def load_profile(name: str, cfg: Path) -> Profile:
         local_ai_model=str(merged.get("local_ai_model", "qwen3.5:9b")),
         local_ai_port=int(merged.get("local_ai_port", 11434)),
         review=review,
+        ocr_models=ocr,
     )
+
+
+def _ocr_models(table: dict) -> str:
+    name = str(table.get("ocr_models", ocrmodels.DEFAULT)).lower()
+    if name not in ocrmodels.SETS:
+        raise UsageError(f"profiles.toml: 'ocr_models' takes {', '.join(repr(n) for n in ocrmodels.SETS)}.")
+    return name
+
+
+def default_ocr_models(cfg: Path) -> str:
+    """``ocr_models`` from [defaults]: for commands that read originals without a profile
+    (exhibit)."""
+    return _ocr_models(_read_toml(cfg / "profiles.toml").get("defaults", {}))
 
 
 @dataclass

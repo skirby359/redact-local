@@ -661,6 +661,10 @@ def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = F
         _save_marks(private, marks)
     cfg = config_dir(config)
     profile = load_profile(_last_profile(out_dir), cfg)
+    # Copies are read back (OCR'd) with the models the run used, so the run's cache serves.
+    from redact_local.extract import use_ocr_models
+
+    use_ocr_models(profile.ocr_models)
     focused = profile.review == "focused" and not full_review
     names_path = private / "names.txt"
     nf = names.parse(names_path) if names_path.is_file() else names.NamesFile()

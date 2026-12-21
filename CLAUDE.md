@@ -39,7 +39,8 @@ copy for that.
 ## Layout
 
 - `src/redact_local/`: `cli` (entry point), `netguard` (in-process network block, installed
-  before heavy imports), `extract` (PDF/image/text to text), `detect` (Presidio + spaCy + custom
+  before heavy imports), `extract` (PDF/image/text to text), `ocrmodels` (the OCR model sets
+  profiles.toml can name), `detect` (Presidio + spaCy + custom
   regexes), `patterns`, `citations`, `names` (names.txt), `placeholders` (key.csv), `review`
   (review.html), `restore`, `pipeline` (ties it together), `copies` (redacted Word/PDF/image
   copies and their metadata scrub), `docxml` (Word internals shared by extract and copies),
