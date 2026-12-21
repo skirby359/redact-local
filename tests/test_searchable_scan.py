@@ -120,6 +120,27 @@ def test_other_pages_are_read_as_before(tmp_path):
         doc[0].insert_text((10, 12), "PLAINTIFF EXHIBIT 0001 FILED", fontsize=6)
         doc.saveIncr()
     assert extract.same_as_schema(p, 2)
+    # Typed text under a see-through picture laid over the whole page (a watermark): it shows.
+    assert extract.same_as_schema(watermarked_pdf(tmp_path / "draft.pdf"), 2)
+
+
+def watermarked_pdf(path):
+    """A typed page with a transparent full-page picture drawn over its text."""
+    import io
+
+    import pymupdf
+    from PIL import Image
+
+    mark = io.BytesIO()
+    Image.new("RGBA", (612, 792), (200, 0, 0, 40)).save(mark, "PNG")
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    for i, line in enumerate(LINES):
+        page.insert_text((72, 90 + 20 * i), line, fontsize=11)
+    page.insert_image(page.rect, stream=mark.getvalue())
+    doc.save(str(path))
+    doc.close()
+    return path
 
 
 # ── names.txt, the copy, the exhibit ───────────────────────────────────────

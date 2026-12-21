@@ -685,11 +685,13 @@ def _picture_to_read(page) -> bool:
 
 def _hidden_chars(page) -> tuple[int, int]:
     """(characters in the page's text layer, those the page doesn't show): drawn invisible
-    (render mode 3, or fully transparent), or under a picture drawn after them. Spaces aren't
-    counted. The drawing log numbers every text span and picture in the order they are drawn."""
+    (render mode 3, or fully transparent), or under an opaque picture drawn after them (one
+    with a mask, such as a watermark PNG laid over the page, lets the text show through).
+    Spaces aren't counted. Text spans and pictures are numbered in the order they are drawn."""
     import pymupdf
 
-    pictures = [(k, pymupdf.Rect(b)) for k, (kind, b) in enumerate(page.get_bboxlog()) if kind == "fill-image"]
+    pictures = [(info["number"], pymupdf.Rect(info["bbox"])) for info in page.get_image_info()
+                if not info.get("has-mask")]
     total = hidden = 0
     for span in page.get_texttrace():
         n = sum(1 for c in span["chars"] if c[0] < 0 or not chr(c[0]).isspace())
