@@ -37,6 +37,7 @@ import logging  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
 import sys  # noqa: E402
+import unicodedata  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 from email import policy  # noqa: E402
 from html.parser import HTMLParser  # noqa: E402
@@ -81,9 +82,12 @@ SNIFF_MAX_BYTES = 64 * 2**20   # an attached file with no usable extension is on
 #
 # 1: the text 0.4.0 yields.
 # 2: a page with a text layer split into scraps over a full-page picture is read by OCR, as a
-#    scanned page (split_layer_page). Nothing else changed: an entry made under 1 is taken over
-#    for a file same_as_schema_1 clears (pipeline._extract_cached).
-EXTRACT_SCHEMA = 2
+#    scanned page (split_layer_page).
+# 3: words a PDF text page spells out one letter at a time (letters in a form's boxes, or drawn
+#    with wide gaps) are read as words (spelled_text).
+# Nothing else changed in 2 or 3: an entry made under an earlier schema is taken over for a file
+# same_as_schema clears (pipeline._extract_cached).
+EXTRACT_SCHEMA = 3
 
 log =logging.getLogger("redact_local.extract")  # the pipeline sends this to the private run.log
 
@@ -645,10 +649,182 @@ def split_layer_page(page, text: str) -> bool:
     return words >= SPLIT_MIN_WORDS and share >= SPLIT_SHORT_SHARE and _covered(page)
 
 
-def same_as_schema_1(p: Path) -> bool:
-    """Whether ``p`` yields the same text under schema 2 as under schema 1: anything but a PDF
-    with a page ``split_layer_page`` picks (or with files attached, which aren't looked into).
-    A cached extraction made under schema 1 is taken over only for these (pipeline)."""
+# A PDF text layer can spell words one letter at a time: letters typed into a form's boxes (a
+# comb field, flattened), or drawn with wide gaps. MuPDF puts a space between every two letters
+# and starts a new line at a wide gap ("Q U E N T\nI\nN\nF\nA K E R T O N"), so no name in it
+# matches, and with no picture under it there is no OCR to fall back on. Such a stretch of
+# one-character words on one baseline is read back into words from where the letters sit
+# (spelled_text): a gap well over the stretch's usual one (an empty box, a space) is a space,
+# any other is no gap.
+SPELLED_MIN_RUN = 3        # one-character words in a row on one baseline...
+SPELLED_PAGE_RUN = 2       # ...or this many on a page where most words are one character
+SPELLED_PAGE_SHARE = 0.5   # (this share of its 10+ words)
+SPELLED_MAX_PITCH = 2.5    # font sizes apart at most, centre to centre: further apart they are a table's columns
+SPELLED_BREAK = 1.5        # a gap over this many times the usual one (plus a tenth of the size) parts two words
+SPELLED_STEADY = 0.15      # the usual gap is measured the way that varies least within this share:
+#                            centre to centre (letters centred in boxes), left edge to left edge
+#                            (letters set in boxes), or edge to edge (letters drawn with wide gaps)
+_ONE_CHAR_PAIR = re.compile(r"(?<!\S)\S\s+\S(?!\S)")   # two one-character words in a row
+
+
+@dataclass
+class LayerChar:
+    """One character of a PDF page's text layer, as ``layer_chars`` reads it."""
+    c: str
+    bbox: tuple | None   # None for a line end
+    line: int            # the text line it is on; every letter of a spelled-out stretch is on the first one's
+
+
+@dataclass
+class _Glyph:
+    c: str
+    bbox: tuple | None
+    line: int
+    size: float = 0.0
+    y: float = 0.0       # baseline
+    flat: bool = False   # on a left-to-right line
+
+
+def _spellable(c: str) -> bool:
+    """A character a box on a form can hold: a letter, digit or punctuation mark, "$" or "+"."""
+    cat = unicodedata.category(c)
+    return cat[0] in "LNPM" or cat in ("Sc", "Sm")
+
+
+def _step(a: _Glyph, b: _Glyph) -> float:
+    """Centre to centre."""
+    return (b.bbox[0] + b.bbox[2] - a.bbox[0] - a.bbox[2]) / 2
+
+
+def _next_letter(a: _Glyph, b: _Glyph) -> bool:
+    """``b`` can be the letter after ``a`` in words spelled out on one line, an empty box or two
+    between them at most."""
+    size = max(a.size, b.size)
+    return (size > 0 and min(a.size, b.size) >= 0.8 * size and abs(a.y - b.y) <= 0.2 * size
+            and 0 < _step(a, b) <= 2 * SPELLED_MAX_PITCH * size)
+
+
+def _spelled_out(run: list[_Glyph]) -> bool:
+    """Most of the letters are close enough together to be words, not a table's columns."""
+    steps = sorted(_step(a, b) for a, b in zip(run, run[1:]))
+    return steps[(len(steps) - 1) // 2] <= SPELLED_MAX_PITCH * max(g.size for g in run)
+
+
+def _word_breaks(run: list[_Glyph]) -> list[bool]:
+    """For each gap between two letters of a spelled-out stretch: whether it parts two words."""
+    size = max(g.size for g in run)
+    pairs = list(zip(run, run[1:]))
+    # On a tie, the first: edge to edge, where a word's space adds the most (in Courier with a
+    # space between letters and two between words, the step from centre to centre grows by half).
+    measures = (
+        [b.bbox[0] - a.bbox[2] for a, b in pairs],      # edge to edge
+        [_step(a, b) for a, b in pairs],                # centre to centre
+        [b.bbox[0] - a.bbox[0] for a, b in pairs],      # left edge to left edge
+    )
+    best = None
+    for values in measures:
+        usual = max(0.0, sorted(values)[(len(values) - 1) // 2])   # most gaps are inside words
+        steady = sum(abs(v - usual) <= SPELLED_STEADY * usual + 0.05 * size for v in values)
+        if best is None or steady > best[0]:
+            best = (steady, values, usual)
+    _steady, values, usual = best
+    return [v > SPELLED_BREAK * usual + 0.1 * size for v in values]
+
+
+def layer_chars(page, flags) -> tuple[list[LayerChar], int]:
+    """A PDF page's text layer as characters with their boxes, line by line, each line ended by
+    "\\n", as MuPDF reads it, except that stretches of one-character words spelled out on one
+    baseline are read as words: the spaces and line ends between their letters become a space
+    where the gap parts two words (its box: the gap) and nothing elsewhere. Returns the
+    characters and how many of those gaps now read differently (0: the page reads as MuPDF
+    reads it)."""
+    glyphs: list[_Glyph] = []
+    n = 0
+    for block in page.get_text("rawdict", flags=flags).get("blocks", []):
+        for line in block.get("lines", []):
+            dx, dy = line.get("dir", (1.0, 0.0))
+            flat = dx > 0 and abs(dy) < 1e-3
+            got = False
+            for span in line.get("spans", []):
+                size = float(span.get("size") or 0.0)
+                for ch in span.get("chars", []):
+                    glyphs.append(_Glyph(ch["c"], tuple(ch["bbox"]), n, size, float(ch["origin"][1]), flat))
+                    got = True
+            if got:
+                glyphs.append(_Glyph("\n", None, n))
+                n += 1
+    words: list[tuple[int, int]] = []   # (first, end) of each run of characters that aren't spaces
+    k = 0
+    while k < len(glyphs):
+        if glyphs[k].c.isspace():
+            k += 1
+            continue
+        end = k
+        while end < len(glyphs) and not glyphs[end].c.isspace():
+            end += 1
+        words.append((k, end))
+        k = end
+
+    def one(w: tuple[int, int]) -> bool:
+        g = glyphs[w[0]]
+        return (w[1] - w[0] == 1 and g.flat and len(g.c) == 1 and _spellable(g.c)
+                and g.bbox[2] > g.bbox[0] and g.size > 0)
+
+    ones = [one(w) for w in words]
+    shortest = (SPELLED_PAGE_RUN if len(words) >= 10 and sum(ones) >= SPELLED_PAGE_SHARE * len(words)
+                else SPELLED_MIN_RUN)
+    runs: list[list[int]] = []
+    current: list[int] = []
+    for w, single in zip(words + [(len(glyphs), len(glyphs))], ones + [False]):
+        if single and current and _next_letter(glyphs[current[-1]], glyphs[w[0]]):
+            current.append(w[0])
+            continue
+        if len(current) >= shortest and _spelled_out([glyphs[i] for i in current]):
+            runs.append(current)
+        current = [w[0]] if single else []
+    join: dict[int, tuple[int, str, tuple | None]] = {}   # letter -> (next letter, what goes between, its box)
+    line_of: dict[int, int] = {}
+    changed = 0
+    for run in runs:
+        breaks = _word_breaks([glyphs[i] for i in run])
+        for i in run:
+            line_of[i] = glyphs[run[0]].line
+        for (i, j), brk in zip(zip(run, run[1:]), breaks):
+            a, b = glyphs[i].bbox, glyphs[j].bbox
+            box = (a[2], min(a[1], b[1]), b[0], max(a[3], b[3])) if brk else None
+            new = " " if brk else ""
+            changed += "".join(g.c for g in glyphs[i + 1:j]) != new
+            join[i] = (j, new, box)
+    out: list[LayerChar] = []
+    k = 0
+    while k < len(glyphs):
+        g = glyphs[k]
+        out.append(LayerChar(g.c, g.bbox, line_of.get(k, g.line)))
+        if k in join:
+            j, new, box = join[k]
+            if new:
+                out.append(LayerChar(new, box, line_of[k]))
+            k = j
+        else:
+            k += 1
+    return out, changed
+
+
+def spelled_text(page, flags, text: str) -> str:
+    """The page's text: ``text`` (MuPDF's own reading of the page with ``flags``), or, where it
+    spells words out one letter at a time, the layer with those read as words (``layer_chars``)."""
+    if not _ONE_CHAR_PAIR.search(text):
+        return text
+    chars, changed = layer_chars(page, flags)
+    return "".join(ch.c for ch in chars) if changed else text
+
+
+def same_as_schema(p: Path, schema: int) -> bool:
+    """Whether ``p`` yields the same text today as under ``schema`` (1 or 2). Schema 2 reads a PDF
+    with a page ``split_layer_page`` picks differently from schema 1; schema 3 also reads a PDF
+    with a text page that ``spelled_text`` reads differently. A PDF with files attached (they
+    aren't looked into) or a password is taken to read differently. A cached extraction made
+    under an earlier schema is taken over only for these (pipeline)."""
     if p.suffix.lower() != ".pdf":
         return True
     import pymupdf
@@ -661,7 +837,11 @@ def same_as_schema_1(p: Path) -> bool:
                 return False
             for page in doc:
                 text = page.get_text("text", flags=flags) or ""
-                if len(text.strip()) >= MIN_TEXT_CHARS and split_layer_page(page, text):
+                if len(text.strip()) < MIN_TEXT_CHARS:
+                    continue
+                if schema < 2 and split_layer_page(page, text):
+                    return False
+                if schema < 3 and spelled_text(page, flags, text) != text:
                     return False
     except Exception:
         return False
@@ -684,7 +864,7 @@ def _pdf(src: Path | bytes, depth: int = 0, budget: list[int] | None = None) -> 
             raise SafeError("A PDF is password-protected.")
         ex = Extracted(text="", kind="pdf", pages=doc.page_count)
         parts = []
-        split = 0
+        split = spelled = 0
         for i, page in enumerate(doc, 1):
             text = page.get_text("text", flags=flags) or ""
             chunk = [f"--- page {i} ---"]
@@ -701,7 +881,10 @@ def _pdf(src: Path | bytes, depth: int = 0, budget: list[int] | None = None) -> 
                     split += 1
             if whole is None and len(text.strip()) >= MIN_TEXT_CHARS:
                 ex.text_pages += 1
-                chunk.append(text.strip())
+                # Decided on MuPDF's reading above, so the same pages are OCR'd as before.
+                words = spelled_text(page, flags, text)
+                spelled += words != text
+                chunk.append(words.strip())
                 page_area = abs(page.rect.width * page.rect.height) or 1.0
                 for img in page.get_images(full=True):
                     try:
@@ -737,6 +920,10 @@ def _pdf(src: Path | bytes, depth: int = 0, budget: list[int] | None = None) -> 
             ex.notes.append(f"{split} page(s) have a text layer split into scraps (words broken by spaces the page "
                             "doesn't show) over a full-page picture. They were read by OCR, like scanned pages, and "
                             "the redacted copy shows them as pictures.")
+        if spelled:
+            ex.notes.append(f"{spelled} page(s) spell words out one letter at a time in the text layer (letters in a "
+                            "form's boxes, or drawn with wide gaps). They were read back into words from where the "
+                            "letters sit: check that names on them came out whole.")
         try:
             attached = _attached_files(doc)
         except Exception:

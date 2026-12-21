@@ -948,8 +948,11 @@ makes every matter read its files again once, and re-opens cleared files whose t
 out differently. Schema 1 is the text 0.4.0 yields, so cache entries written by 0.4.0 are
 taken over as they are instead of being read again (under the default `ocr_models` only:
 0.4.0 read with those). Schema 2 reads a PDF page whose text
-layer is split into scraps over a full-page picture by OCR (below); every other file reads
-as under schema 1, so its schema-1 entry is taken over too and only those PDFs are read again.
+layer is split into scraps over a full-page picture by OCR (below). Schema 3 reads words a PDF
+text page spells out one letter at a time (letters in a form's boxes) as words (below). Every
+other file reads as under schema 1, so an entry made under schema 1 or 2 is taken over for it
+and only the PDFs a later schema reads differently are read again. Telling which those are
+opens each PDF and reads its text layer, without OCR.
 
 The files: `_redact\manifest.json` gains a `sources` map (per source file: SHA-256 of the
 original and of its text, the redacted intervals as text offsets, the intervals that show
@@ -1184,6 +1187,23 @@ venv, so lift it while updating packages).
   page is read as a scanned page: OCR text only, marked `[OCR]` so the OCR rules apply, and
   flattened to a picture in the redacted copy. The review sheet's Files notes say how many
   pages. A split layer with no full-page picture is still read as it is.
+- A PDF text layer can spell words out one letter at a time: letters typed into a form's
+  boxes (a flattened comb field), or drawn with wide gaps. MuPDF reads that as
+  "Q U E N T I N", often with a new line at a wide gap, so names in it didn't match, and with
+  no picture there was no OCR to catch them (on synthetic forms OCR read such pages worse than
+  the layer: the boxes break its lines). A stretch of three or more one-character words in a row on one
+  baseline (two on a page where most words are one character), most of them no more than 2.5
+  font sizes apart, is now read back into words from where the letters sit: a gap well over the
+  stretch's usual one (an empty box, a space) parts two words, any other gap is closed. The usual
+  gap is measured the way that varies least: centre to centre (letters centred in boxes), left
+  edge to left edge, or edge to edge (letters drawn with wide gaps). The redacted copy and
+  `exhibit` find values in the same reading, so the letters are blacked out too. The review
+  sheet's Files notes say how many pages. Not handled: a field whose letters MuPDF reads two
+  at a time ("Q U E N T IN", when the boxes are barely wider than the letters), letters
+  drawn top to bottom or at an angle, and form fields that are still fillable (not in the
+  text at all, see above). Ordinary text with three one-letter words in a row ("A B C") is
+  closed up too ("ABC"). Form boxes usually hold capitals, and the model misses many names in
+  ALL CAPS (above): put the people in names.txt.
 - DOCX: everything that holds text is read (see [What gets detected](#what-gets-detected)),
   but not embedded objects (an embedded spreadsheet, a chart's data). Pictures placed in the file
   (a screenshot pasted under a caption) are OCR'd where they sit and marked
@@ -1229,8 +1249,9 @@ placeholder stability across files and reruns, redacted file names, OCR on a ren
 Cyrillic OCR and Cyrillic names (the OCR tests skip when the model isn't installed), the
 OCR model sets (the setting, the cache fingerprint per set, a set that isn't installed or
 whose file differs, and reading, redacting and blacking out with PP-OCRv6 when it is installed),
-PDF text layer and scanned-page fallback, files attached to PDFs (portfolios, paperclips,
-nesting, unreadable attachments), EML and DOCX, restore round trips (text and DOCX) and
+PDF text layer and scanned-page fallback, words spelled out one letter at a time (form boxes,
+wide gaps), files attached to PDFs (portfolios, paperclips, nesting, unreadable attachments),
+EML and DOCX, restore round trips (text and DOCX) and
 court copies, check / where / adopt, the run's own check writing its findings into names.txt, the graded check (one case per noise shape, focused and full review), cleared files (what stays cleared, what re-opens, what a check then hides and shows, `clear`, `status`, the list Claude may read), the OCR cache, its fingerprint and the copies' read-back cache, reruns (the model's cache, kept outputs and copies, call counts showing only what changed is done again, the same matter run with and without the caches and compared, a run on one file checking the matter), the review sheet's possible misses in a focused and a full review, ID-card and listed pages blanked whole, exhibits (text-layer PDF, scanned PDF, image), redacted
 copies (a Word file with the name split across runs and in the header, footer, footnote,
 comment, text box, tracked changes, a picture and the properties; a PDF with a text page, a

@@ -57,7 +57,7 @@ def test_the_default_set_is_the_bundled_one_and_its_cache_id_is_what_0_4_0_wrote
     assert ocrmodels.SETS["pp-ocrv3"].bundled
     # The text-cache fingerprint for the default set is unchanged, so no matter is read again.
     assert extract.ocr_models_id().startswith("rapidocr-onnxruntime ")
-    assert len(pipeline._earlier_fingerprints()) == 3     # schema 1's, then 0.4.0's two
+    assert len(pipeline._earlier_fingerprints()) == 4     # schema 2's and 1's, then 0.4.0's two
 
 
 def test_profiles_toml_chooses_the_set_and_refuses_an_unknown_one(tmp_path):
@@ -81,10 +81,11 @@ def test_each_set_reads_into_its_own_cache_and_0_4_0_entries_serve_only_the_defa
     monkeypatch.setattr(extract, "_MODELS", "pp-ocrv6-small")
     small = pipeline._extractor_fingerprint()
     assert "pp-ocrv6-small" in extract.ocr_models_id() and small != default
-    # 0.4.0's cache entries hold PP-OCRv3 text: never taken over for another set. Schema 1's
-    # (same models, named in its fingerprint) still is.
-    one = hashlib.sha256(f"extract schema 1; {extract.ocr_models_id()}".encode()).hexdigest()[:16]
-    assert pipeline._earlier_fingerprints() == (one,)
+    # 0.4.0's cache entries hold PP-OCRv3 text: never taken over for another set. Schema 1's and
+    # 2's (same models, named in their fingerprints) still are.
+    two, one = (hashlib.sha256(f"extract schema {n}; {extract.ocr_models_id()}".encode()).hexdigest()[:16]
+                for n in (2, 1))
+    assert pipeline._earlier_fingerprints() == ((two, 2), (one, 1))
 
 
 # ── a set that isn't installed ──

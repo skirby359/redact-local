@@ -218,7 +218,8 @@ def _residue(text: str, finder: _Finder, hidden: list[str]) -> int:
 def _pdf(src: Path, out: Path, finder: _Finder, result: ExhibitResult) -> None:
     import pymupdf
 
-    from redact_local.extract import MIN_TEXT_CHARS, PAGE_DPI, _ocr_dpi, _pixmap_to_rgb, split_layer_page
+    from redact_local.extract import (MIN_TEXT_CHARS, PAGE_DPI, _ocr_dpi, _pixmap_to_rgb, spelled_text,
+                                      split_layer_page)
 
     try:
         doc = pymupdf.open(src)
@@ -278,7 +279,7 @@ def _pdf(src: Path, out: Path, finder: _Finder, result: ExhibitResult) -> None:
     with pymupdf.open(out) as copy:
         for pno, (hidden, used_ocr) in hidden_by_page.items():
             page = copy[pno]
-            text = page.get_text("text") or ""
+            text = spelled_text(page, 0, page.get_text("text") or "")
             if used_ocr:
                 dpi = _ocr_dpi(page.rect, PAGE_DPI)
                 text += "\n" + "\n".join(t for *_b, t in _ocr_lines(_pixmap_to_rgb(page.get_pixmap(dpi=dpi, alpha=False))))
@@ -286,17 +287,20 @@ def _pdf(src: Path, out: Path, finder: _Finder, result: ExhibitResult) -> None:
 
 
 def _text_lines(page) -> list[list[tuple[str, tuple]]]:
-    """Each text line as [(char, bbox)], in reading order."""
-    out = []
-    raw = page.get_text("rawdict", flags=0)
-    for block in raw.get("blocks", []):
-        for line in block.get("lines", []):
-            chars = []
-            for span in line.get("spans", []):
-                for ch in span.get("chars", []):
-                    chars.append((ch["c"], tuple(ch["bbox"])))
+    """Each text line as [(char, bbox)], in reading order. Digits and letters spelled out one
+    at a time (in a form's boxes) read as words, as extraction reads them (extract.layer_chars)."""
+    from redact_local.extract import layer_chars
+
+    out, chars = [], []
+    for ch in layer_chars(page, 0)[0]:
+        if ch.bbox is None:
             if chars:
                 out.append(chars)
+            chars = []
+        else:
+            chars.append((ch.c, tuple(ch.bbox)))
+    if chars:
+        out.append(chars)
     return out
 
 
