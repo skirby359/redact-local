@@ -67,8 +67,10 @@ def _clean(value: str) -> str:
     return " ".join(re.sub(r"=>|[|#\[\]]", " ", value).split()).strip(" ,;:")
 
 
-def apply(matter: Path, result) -> FixResult:
-    """``result``: a ``check.CheckResult`` for the matter's current output."""
+def apply(matter: Path, result, blocks: names.RunBlocks | None = None) -> FixResult:
+    """``result``: a ``check.CheckResult`` for the matter's current output. ``blocks``: the
+    run's blocks in names.txt, so a later round adds to the FOUND BY CHECK block the first
+    round wrote instead of starting another under the same heading."""
     from redact_local import check
     from redact_local.detect import ident_for
     from redact_local.pipeline import PRIVATE
@@ -167,15 +169,14 @@ def apply(matter: Path, result) -> FixResult:
         fix.spellings = res.added
         fix.lines += res.lines
     if new or value_lines:
-        text = names_path.read_text(encoding="utf-8-sig")
-        lead = "" if not text else ("\n" if text.endswith("\n") else "\n\n")
-        block = ["#", HEADING.format(day=date.today().isoformat())]
-        start = (text + lead + "\n".join(block)).count("\n") + 2      # 1-based line of the first new entry
         entries = [names._suggestion_line(s, active=True) for s in new] + value_lines
-        for i, line in enumerate(entries):
-            block.append(line)
-            fix.lines.append(start + i)
-        names.write_keeping_state(names_path, text + lead + "\n".join(block) + "\n")
+        fresh = ["#", HEADING.format(day=date.today().isoformat()), *entries]
+        mark = blocks.mark() if blocks is not None else 0
+        added = names.write_block(names_path, blocks, "check", fresh, lambda old: {len(old): entries},
+                                  keep_state=True)
+        if blocks is not None:
+            fix.lines = blocks.moved(fix.lines, mark)   # a spelling's line below the block moved down
+        fix.lines += added[-len(entries):]
         fix.people = sum(1 for s in new if s.category == "PERSON")
         fix.identifiers = len(new) - fix.people + len(value_lines)
         fix.from_ai = len(value_lines) + sum(1 for s in new if "local AI" in (s.note or ""))

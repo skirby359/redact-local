@@ -230,7 +230,8 @@ redacted unless you keep them:
   `# [PHONE-1]` note, so leave the note in place.
 - **A line commented out when you save is left in the output.**
 - **Until you save, everything listed stays redacted.** The same goes for values a later
-  run adds (under a `# NEW on <date>` heading): redacted until you save the file again.
+  run adds (under a `# NEW on <date>` heading, one per run however many passes it makes):
+  redacted until you save the file again.
   The run prints how many are waiting. The tool tells your save from its own by a hash
   kept in `_redact
 ames.state.json` (placeholders only, no values); its own writes
@@ -691,7 +692,8 @@ metadata is searched too. It looks for:
 **In a run, findings go into names.txt.** A known value written another way is added to
 that value's own line (an active line redacts it on the second pass; a commented-out line
 leaves it in). A word beside or of a person's name, and an identifier shape, gets a new
-line, uncommented, under a `# FOUND BY CHECK` heading, so it is redacted. If one of them is
+line, uncommented, under a `# FOUND BY CHECK` heading (one per run, however many rounds of
+fixes it makes), so it is redacted. If one of them is
 fine as it is, put `# ` in front of its line and save: it is then left in on purpose and
 not reported again. That replaces `check --ok` for anything that has a line. The run
 prints the names.txt line numbers it added to, never the values.

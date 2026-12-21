@@ -627,15 +627,164 @@ def noted_placeholders(path: Path) -> set[str]:
                           if line.rstrip() not in _BOILERPLATE) if ph}
 
 
+# ── One block per run ──────────────────────────────────────────────────────
+#
+# ``run`` makes up to four passes and three rounds of check fixes. Each pass that listed a
+# value and each round that fixed one used to start a block under its own heading, so one
+# run could leave three NEW and three FOUND BY CHECK headings for the same day, with the
+# run's new lines scattered between them. A ``RunBlocks`` lasts one run: the first write of
+# each kind starts a block as before, and the run's later writes of that kind go inside it.
+# Lines are only ever inserted into a block this run wrote: no line already in names.txt
+# changes, though lines below an insertion get new numbers (``RunBlocks.moved``).
+
+
+def _split_lines(text: str) -> list[str]:
+    """names.txt as read (``\\n`` line ends) in lines. Only ``\\n`` splits, so a line holding
+    another separator (a form feed, U+2028) is written back as it was."""
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _block_key(line: str) -> str:
+    """How a line of a run's block is known again later: by its note when it has one, so a
+    spelling ``add_spellings`` added to it, or a "# " the user took off, doesn't hide it."""
+    return _line_parts(line)[1] or line.rstrip()
+
+
+@dataclass
+class _Block:
+    start: int           # 0-based index of its first line
+    keys: list[str]      # _block_key of each of its lines, as last written
+
+
+class RunBlocks:
+    """The blocks one ``run`` has written to names.txt, by kind: "new" (``append_found``) and
+    "check" (``autofix.apply``)."""
+
+    def __init__(self) -> None:
+        self._blocks: dict[str, _Block] = {}
+        self._writes: list[list[tuple[int, int]]] = []   # per write: (0-based line, lines put before it)
+
+    def mark(self) -> int:
+        """A point to follow line numbers from (``moved``)."""
+        return len(self._writes)
+
+    def moved(self, line_nos: list[int], since: int) -> list[int]:
+        """1-based names.txt line numbers as they were at ``since`` (a ``mark()``), as they are now."""
+        out = []
+        for n in line_nos:
+            i = n - 1
+            for inserted in self._writes[since:]:
+                i += sum(count for at, count in inserted if at <= i)
+            out.append(i + 1)
+        return out
+
+    def find(self, kind: str, lines: list[str]) -> tuple[int, int] | None:
+        """(start, length) of this run's ``kind`` block in ``lines``, or None if the run has
+        none, or it isn't there as the run left it (the user changed it while the run worked)."""
+        b = self._blocks.get(kind)
+        if b is None:
+            return None
+        m = len(b.keys)
+        keys = [_block_key(line) for line in lines]
+        if keys[b.start:b.start + m] == b.keys:
+            return b.start, m
+        # Lines the user added above it while the run worked moved it.
+        return next(((s, m) for s in range(len(lines) - m + 1) if keys[s:s + m] == b.keys), None)
+
+    def wrote(self, kind: str, start: int, block: list[str], inserted: list[tuple[int, int]]) -> None:
+        for b in self._blocks.values():
+            b.start += sum(count for at, count in inserted if at <= b.start)
+        self._blocks[kind] = _Block(start, [_block_key(line) for line in block])
+        self._writes.append(inserted)
+
+
+def write_block(path: Path, blocks: RunBlocks | None, kind: str, fresh: list[str],
+                extend: Callable[[list[str]], dict[int, list[str]]], keep_state: bool = False) -> list[int]:
+    """Add lines to names.txt: inside this run's ``kind`` block when it has one, else ``fresh``
+    as a new block at the end, after a blank line. ``extend(block)`` places the new lines in
+    the run's block: {i: lines to put before block[i]}, i == len(block) for after its last line.
+    Lines are only inserted, so none already in the file changes.
+
+    ``keep_state``: written as the tool's own change (``write_keeping_state``); otherwise a new
+    block is appended to the file as it is. Returns the 1-based line numbers of the lines
+    added (not the blank line before a new block).
+    """
+    text = path.read_text(encoding="utf-8-sig") if path.is_file() else ""
+    lines = _split_lines(text)
+    found = blocks.find(kind, lines) if blocks is not None else None
+    if found is None:
+        start = len(lines) + (1 if lines else 0)
+        block, added = list(fresh), list(range(len(fresh)))
+        inserted = [(len(lines), start - len(lines) + len(fresh))]
+        new_lines = [*lines, *([""] if lines else []), *fresh]
+    else:
+        start, length = found
+        old = lines[start:start + length]
+        where = extend(old)
+        block, added, inserted = [], [], []
+        for i in range(length + 1):
+            put = where.get(i, [])
+            if put:
+                inserted.append((start + i, len(put)))
+            for line in put:
+                added.append(len(block))
+                block.append(line)
+            if i < length:
+                block.append(old[i])
+        new_lines = [*lines[:start], *block, *lines[start + length:]]
+    new_text = "\n".join(new_lines) + "\n"
+    if keep_state:
+        write_keeping_state(path, new_text)
+    elif new_text.startswith(text):
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(new_text[len(text):])
+    else:
+        path.write_text(new_text, encoding="utf-8")
+    if blocks is not None:
+        blocks.wrote(kind, start, block, inserted)
+    return [start + a + 1 for a in added]
+
+
+def _found_line(s: Suggestion, identifiers_active: bool) -> str:
+    return _suggestion_line(s, identifiers_active and s.category != "PERSON")
+
+
+def _extend_found(block: list[str], new: list[Suggestion], identifiers_active: bool) -> dict[int, list[str]]:
+    """Where later finds go in the run's own listing block: each at the end of its kind's group,
+    a group heading added (in the usual order) where the kind is new to the block."""
+    where: dict[int, list[str]] = {}
+    group_headings = {g for g, _c in _GROUPS}
+    heads = {line.rstrip(): i for i, line in enumerate(block) if line.rstrip() in group_headings}
+    if identifiers_active and any(s.category != "PERSON" for s in new) and IDENTIFIER_HELP not in block:
+        where.setdefault(min(heads.values(), default=len(block)), []).append(IDENTIFIER_HELP)
+    named = {c for _g, cats in _GROUPS for c in cats}
+    for pos, (heading_line, cats) in enumerate(_GROUPS):
+        group = [_found_line(s, identifiers_active) for s in new
+                 if (s.category in cats if cats else s.category not in named)]
+        if not group:
+            continue
+        if heading_line in heads:
+            at = min((i for i in heads.values() if i > heads[heading_line]), default=len(block))
+            where.setdefault(at, []).extend(group)
+        else:
+            at = min((heads[g] for g, _c in _GROUPS[pos + 1:] if g in heads), default=len(block))
+            where.setdefault(at, []).extend([heading_line, *group])
+    return where
+
+
 def append_found(path: Path, found: list[Suggestion], profile_name: str, identifiers_active: bool = False,
-                 heading: str = "") -> list[str]:
+                 heading: str = "", blocks: RunBlocks | None = None) -> list[str]:
     """Opt-in profiles: list every value the scan found that no names.txt line notes yet,
     grouped by kind. People are commented out; with ``identifiers_active``, identifiers are
     written uncommented (redacted unless the user comments them out). Returns the placeholders
     added. ``heading`` replaces the NEW line's wording (check's findings say where they came from).
+    ``blocks``: a later pass of the same run adds to the block its first pass wrote.
 
     Lines are matched to detections by the "# [PHONE-2]" note, so one value is listed once
-    however it is spelled. Appends only: the user's own lines are never rewritten.
+    however it is spelled. Adds lines only: the user's own lines are never rewritten.
     """
     listed = noted_placeholders(path)
     new = [s for s in found if s.placeholder not in listed]
@@ -658,11 +807,8 @@ def append_found(path: Path, found: list[Suggestion], profile_name: str, identif
     for heading_line, cats in _GROUPS:
         group = [s for s in new if (s.category in cats if cats else s.category not in named)]
         if group:
-            block += [heading_line, *(_suggestion_line(s, identifiers_active and s.category != "PERSON")
-                                      for s in group)]
-    lead = "" if not existing else ("\n" if existing.endswith("\n") else "\n\n")
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(lead + "\n".join(block) + "\n")
+            block += [heading_line, *(_found_line(s, identifiers_active) for s in group)]
+    write_block(path, blocks, "new", block, lambda old: _extend_found(old, new, identifiers_active))
     return [s.placeholder for s in new]
 
 

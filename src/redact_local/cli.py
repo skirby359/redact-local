@@ -154,6 +154,9 @@ def cmd_run(args) -> int:
     # CheckResult.timing), and the wall clock for all of it.
     spent = {"read": 0.0, "detect": 0.0, "copies": 0.0, "copies_read_back": 0.0, "check": 0.0}
     rounds = 0
+    # Every pass and every round of fixes adds to one NEW block and one FOUND BY CHECK block in
+    # names.txt, not a block each.
+    blocks = names.RunBlocks()
     started = time.perf_counter()
     with _quiet(log_path):
         try:
@@ -161,7 +164,7 @@ def cmd_run(args) -> int:
                 nonlocal rounds
                 res = pipeline.run(args.path, args.profile, args.config, suggest_names=args.suggest_names,
                                    convert=args.convert, copies=not args.no_copies, use_cache=not args.no_cache,
-                                   full_review=args.full_review)
+                                   full_review=args.full_review, blocks=blocks)
                 rounds += 1
                 passes.append(res.reuse)
                 for k, v in (res.summary.get("timing") or {}).items():
@@ -183,13 +186,21 @@ def cmd_run(args) -> int:
                 # reads for the first time), so repeat while it changes something, up to 3 rounds.
                 first = result
                 chk = look()
+                # fix.lines are names.txt line numbers as of blocks mark ``fixed_at``: lines a later
+                # pass or round puts in a block above them move them down.
+                fixed_at = 0
                 for _round in range(3):
-                    step = autofix.apply(result.matter, chk)
+                    step = autofix.apply(result.matter, chk, blocks)
                     if not step.changed:
                         break
+                    if fix is not None:
+                        fix.lines = blocks.moved(fix.lines, fixed_at)
                     fix = step if fix is None else autofix.merge(fix, step)
+                    fixed_at = blocks.mark()
                     result = once()
                     chk = look()
+                if fix is not None:
+                    fix.lines = blocks.moved(fix.lines, fixed_at)
                 # What the first pass did to names.txt is what the user needs to hear about.
                 result.names_created = first.names_created
                 result.names_suggested = first.names_suggested

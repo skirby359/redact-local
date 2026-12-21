@@ -795,7 +795,7 @@ def _open_log(private: Path) -> tuple[Path, logging.Handler]:
 def run(
     path: str | os.PathLike, profile_name: str = "client", config: str | os.PathLike | None = None,
     suggest_names: bool = False, convert: bool = False, copies: bool = True, use_cache: bool = True,
-    full_review: bool = False,
+    full_review: bool = False, blocks: names.RunBlocks | None = None,
 ) -> RunResult:
     """Redact a matter. People the scan finds are added to names.txt, commented out,
     while names.txt is still the blank template, or always with ``suggest_names``.
@@ -808,7 +808,9 @@ def run(
     text again, and write every output and copy again. What is redacted is the same either
     way: the caches and the files kept from the last run only save the work of making the
     same thing twice. ``full_review``: grade possible misses and lay out the review sheet as
-    a full review does, whatever the profile's ``review`` says (it can only widen)."""
+    a full review does, whatever the profile's ``review`` says (it can only widen). ``blocks``:
+    the names.txt blocks this ``run`` command has written, when it makes several passes, so
+    every pass lists its finds in one NEW block."""
     matter, scope = matter_paths(path)
     private = matter / PRIVATE
     private.mkdir(exist_ok=True)
@@ -817,7 +819,7 @@ def run(
     log_path, handler = _open_log(private)
     try:
         result = _run(matter, scope, private, out_dir, log_path, profile_name, config, suggest_names, convert,
-                      copies, use_cache, full_review)
+                      copies, use_cache, full_review, blocks)
         legacy = legacy_out_dir(matter)
         result.legacy_out = legacy if legacy.is_dir() else None
         drafts = matter / DRAFTS
@@ -831,7 +833,7 @@ def run(
 
 
 def _run(matter, scope, private, out_dir, log_path, profile_name, config, suggest_names=False, convert=False,
-         make_copies=True, use_cache=True, full_review=False) -> RunResult:
+         make_copies=True, use_cache=True, full_review=False, blocks=None) -> RunResult:
     from redact_local import ledger
     from redact_local.detect import MISSPELLINGS, Engine
     from redact_local.extract import extract
@@ -982,7 +984,8 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
                 # seen it) and keep the recorded hash, so the next run sees their save.
                 names.save_state(names_path, pending, leave, sha256=stored_hash)
             else:
-                added = names.append_found(names_path, found, profile.name, identifiers_active=profile.identifiers_redacted)
+                added = names.append_found(names_path, found, profile.name, identifiers_active=profile.identifiers_redacted,
+                                           blocks=blocks)
                 suggested = len(added)
                 pending |= set(added)
                 names.save_state(names_path, pending, leave)
