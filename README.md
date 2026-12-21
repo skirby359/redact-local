@@ -382,6 +382,14 @@ model often takes only one half of a "Last, First" name. A display name with a b
 word (Inc, LLC, Law, Auto, Repair, Brake, Bank, Support, Notifications...) or made only of
 ordinary words is left to the other detectors.
 
+**What the model tags as a person is trimmed** before it gets a placeholder. Form labels at its
+ends (Buyer, Co-Buyer, Purchaser, Phone, Signature, Date...) come off while two words are left,
+so "Quentin Fakerton Co-Buyer" gets the same placeholder and names.txt line as "Quentin
+Fakerton". A detection made only of labels ("Purchaser's Signature") is dropped. A number run into
+either end comes off. In typed text, a "name" made only of one- or two-letter lower-case scraps
+("de", "la el"), which a PDF text layer that splits its words apart produces, is dropped too.
+A first name that is also a word ("Miles", "Will") is the word right after a number ("60,000 Miles").
+
 **OCR'd text** (photos, scanned pages) gets three more rules, because handwriting and
 photographed forms defeat exact matching:
 
