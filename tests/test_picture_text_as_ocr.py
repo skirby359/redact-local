@@ -120,7 +120,6 @@ def test_the_word_copy_boxes_the_misread_name_in_the_picture(matter, tmp_path):
 # ── the extraction cache: schema 3 ──
 
 def test_schema_3_changes_only_word_files_with_pictures_and_pdfs_with_attached_files(tmp_path):
-    assert extract.EXTRACT_SCHEMA == 3
     plain = word_file(tmp_path / "plain.docx", tmp_path, picture=False)
     shot = word_file(tmp_path / "shot.docx", tmp_path)
     pdf = text_pdf(tmp_path / "letter.pdf", tmp_path)
@@ -141,14 +140,14 @@ def test_earlier_cache_entries_are_taken_over_unless_schema_3_reads_the_file_dif
         return hashlib.sha256(f"extract schema {n}; {extract.ocr_models_id()}".encode()).hexdigest()[:16]
 
     earlier = pipeline._earlier_fingerprints()
-    assert earlier[:2] == ((under(2), 2), (under(1), 1)) and len(earlier) == 4
-    assert all(schema == 1 for _fp, schema in earlier[2:])                 # 0.4.0's
+    assert earlier[1:3] == ((under(2), 2), (under(1), 1)) and len(earlier) == 5
+    assert all(schema == 1 for _fp, schema in earlier[3:])                 # 0.4.0's
     cache = tmp_path / "cache"
     cache.mkdir()
     plain = word_file(tmp_path / "plain.docx", tmp_path, picture=False)
     shot = word_file(tmp_path / "shot.docx", tmp_path)
     pdf = text_pdf(tmp_path / "letter.pdf", tmp_path)
-    old = {plain: under(2), shot: under(2), pdf: earlier[2][0]}
+    old = {plain: under(2), shot: under(2), pdf: earlier[3][0]}
     for p, fp in old.items():
         with (cache / f"{hashlib.sha256(fp.encode() + p.read_bytes()).hexdigest()}.pkl").open("wb") as fh:
             pickle.dump(extract.Extracted(text="read earlier", kind="old"), fh)

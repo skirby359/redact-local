@@ -15,7 +15,8 @@
   re-read with the East Slavic model if scripts/fetch_ocr_models.py installed it,
   and counted as unread Cyrillic (flagged for a manual check) if not.
 - TXT/MD: read as text. EML: headers and body; attachments are named, not opened. Pictures
-  the body shows (pasted or inline) aren't read either: they are counted and noted.
+  the body shows (pasted, inline, or carried in the HTML as data: URLs) are OCR'd, after the
+  body text.
 - DOCX: every part that holds text (python-docx, if installed): body, tables, content
   controls, text boxes, every header and footer, footnotes, endnotes and comments, with
   tracked changes accepted (deleted text left out, inserted text read). Pictures placed in
@@ -24,8 +25,8 @@
 
 A picture's text is marked as OCR'd (PICTURE_HEAD), so the OCR rules apply to it
 (detect.ocr_ranges). On a PDF text page the pictures come after the text layer, so their text
-runs to the end of the page; in a Word file typed text goes on after a picture, so its text
-ends at a PICTURE_END line.
+runs to the end of the page; in a Word file and an email typed text goes on after a picture,
+so its text ends at a PICTURE_END line.
 
 Only text comes out. Images are never copied anywhere.
 """
@@ -65,10 +66,11 @@ REGION_MIN_SHARE = 0.10    # OCR embedded images covering >= 10% of a text page
 # 145 MP render, and the OCR model fails to allocate memory. Letter and legal pages at
 # 300 DPI fit under this, so ordinary documents render exactly as before.
 MAX_OCR_SIDE = 4200
-# Pictures in a Word file smaller than this are bullets, rules and spacers, not text.
+# Pictures in a Word file or an email's body smaller than this are bullets, rules and spacers,
+# not text.
 DOCX_PICTURE_MIN_SIDE = 12   # pixels
 DOCX_PICTURE_MIN_AREA = 1500
-MAX_DOCX_PICTURES = 500      # distinct pictures OCR'd per Word file
+MAX_DOCX_PICTURES = 500      # distinct pictures OCR'd per Word file or email
 VECTOR_PICTURE_DPI = 200     # a WMF sized at 72 DPI is rendered at this instead
 MAX_ATTACHMENT_DEPTH = 3   # a portfolio inside a portfolio inside a portfolio
 MAX_ATTACHMENTS = 1000     # per file on disk, all levels: nested copies can multiply from a few KB
@@ -92,7 +94,11 @@ SNIFF_MAX_BYTES = 64 * 2**20   # an attached file with no usable extension is on
 # 3: the text of a picture in a Word file ends at a PICTURE_END line. Nothing else changed: an
 #    entry made under 2 is taken over for a file same_as_schema_2 clears, and one made under 1
 #    for a file both clear (same_as_schema).
-EXTRACT_SCHEMA = 3
+# 4: the pictures an email's body shows are OCR'd (PICTURE_HEAD to PICTURE_END, after the body),
+#    and a picture Outlook puts beside the body with no file attached is one of them rather than
+#    an attachment. Nothing else changed: an earlier entry is taken over for a file
+#    same_as_schema_3 and every step before it clear.
+EXTRACT_SCHEMA = 4
 
 # The lines around text OCR'd from a picture inside a file (see the module's docstring).
 PICTURE_HEAD = "[text in embedded image]"
@@ -110,8 +116,7 @@ class Extracted:
     ocr_pages: int = 0
     ocr_regions: int = 0
     images_ocr: int = 0
-    images_unread: int = 0         # pictures in a DOCX that couldn't be opened: their text isn't in the output
-    pictures_not_read: int = 0     # pictures an email's body shows (pasted, inline): not read, their text isn't in the output
+    images_unread: int = 0         # pictures in a DOCX or an email's body that couldn't be opened: their text isn't in the output
     attachments: int = 0           # files attached to a PDF that were read
     attachments_skipped: int = 0   # not opened: an unsupported type, or an email's attachment
     attachments_failed: int = 0    # attached to a PDF but couldn't be read: the run is partial
@@ -706,20 +711,41 @@ def same_as_schema_2(p: Path) -> bool:
             return False
         return True
     if ext == ".pdf":
-        import pymupdf
+        return not _attaches_files(p)
+    return True
 
+
+def _attaches_files(p: Path) -> bool:
+    """Whether a PDF has files attached (or can't be looked into: it counts as having some)."""
+    import pymupdf
+
+    try:
+        with pymupdf.open(p) as doc:
+            return doc.needs_pass or bool(_attached_files(doc))
+    except Exception:
+        return True
+
+
+def same_as_schema_3(p: Path) -> bool:
+    """Whether ``p`` yields the same text under schema 4 as under schema 3: anything but an email
+    whose body shows a picture (OCR'd now) or a PDF with files attached (one may be such an
+    email). Whether a picture holds text isn't looked into: any picture counts. A file that
+    can't be looked into counts as changed."""
+    ext = p.suffix.lower()
+    if ext == ".eml":
         try:
-            with pymupdf.open(p) as doc:
-                return not doc.needs_pass and not _attached_files(doc)
+            return not _email_parts(email.message_from_bytes(p.read_bytes(), policy=policy.default))[1]
         except Exception:
             return False
+    if ext == ".pdf":
+        return not _attaches_files(p)
     return True
 
 
 def same_as_schema(p: Path, schema: int) -> bool:
-    """Whether ``p`` yields today's text under ``schema`` (1 or 2): no step since changed it. A
+    """Whether ``p`` yields today's text under ``schema`` (1 to 3): no step since changed it. A
     cached extraction made under ``schema`` is taken over only then (pipeline._extract_cached)."""
-    steps = {1: same_as_schema_1, 2: same_as_schema_2}   # step n: from schema n to n + 1
+    steps = {1: same_as_schema_1, 2: same_as_schema_2, 3: same_as_schema_3}   # step n: from schema n to n + 1
     return all(steps[n](p) for n in range(schema, EXTRACT_SCHEMA))
 
 
@@ -899,7 +925,7 @@ def _pdf_attachment(doc, n: int, names: list[str], xref: int, ex: Extracted, dep
     ex.attachments += 1 + sub.attachments
     ex.attachments_skipped += sub.attachments_skipped
     ex.attachments_failed += sub.attachments_failed
-    ex.pictures_not_read += sub.pictures_not_read
+    ex.images_unread += sub.images_unread
     ex.ocr_regions += sub.ocr_regions
     text = sub.text
     if sub.kind == "image":
@@ -984,27 +1010,64 @@ def html_to_text(html: str) -> str:
 # The line _eml writes for each attachment. The pipeline analyzes the name in it the
 # way it analyzes a file name, so "RobertFakename2024.docx" doesn't pass as one token.
 ATTACHMENT_NAME_LINE = re.compile(r"^\[attachment not processed: (.+)\]$", re.M)
-# A picture an HTML body carries in itself rather than in a part of its own.
-_DATA_URL_IMG = re.compile(r"""<img\b[^>]*?\bsrc\s*=\s*["']?\s*data:image/""", re.I)
+# A picture an HTML body carries in itself rather than in a part of its own: its parameters
+# ("png;base64") and its data, in double quotes, single quotes or none.
+_DATA_URL_IMG = re.compile(r"""<img\b[^>]*?\bsrc\s*=\s*(?:"\s*data:image/([^,"]*),([^"]*)"|"""
+                           r"""'\s*data:image/([^,']*),([^']*)'|data:image/([^,\s>]*),([^\s>]*))""", re.I)
 
 
-def _body_pictures(part, attached: set[int]) -> int:
-    """Pictures in an email's body, which ``_eml`` doesn't read: picture parts outside its
-    attachments (what the body shows inline, as Outlook writes a pasted screenshot) and pictures
-    an HTML part holds as data: URLs. An attachment, and an email attached to it, are counted as
-    one attachment instead."""
-    if id(part) in attached or part.get_content_type() == "message/rfc822":
-        return 0
-    if part.is_multipart():
-        return sum(_body_pictures(p, attached) for p in part.iter_parts())
-    if part.get_content_maintype() == "image":
-        return 1
-    if part.get_content_type() == "text/html":
+def _data_url_pictures(html: str) -> list[bytes]:
+    """The pictures an HTML part holds as data: URLs, in order. One that can't be decoded comes
+    out as no bytes, so it counts as a picture that couldn't be read."""
+    import base64
+    import binascii
+    from urllib.parse import unquote_to_bytes
+
+    out = []
+    for m in _DATA_URL_IMG.finditer(html):
+        params, data = next((m.group(i), m.group(i + 1)) for i in (1, 3, 5) if m.group(i) is not None)
         try:
-            return len(_DATA_URL_IMG.findall(part.get_content()))
-        except Exception:
-            return 0
-    return 0
+            if "base64" in params.lower():
+                data = re.sub(r"\s+", "", data)
+                out.append(base64.b64decode(data + "=" * (-len(data) % 4)))
+            else:
+                out.append(unquote_to_bytes(data))
+        except (binascii.Error, ValueError):
+            out.append(b"")
+    return out
+
+
+def _email_parts(msg) -> tuple[list, list[bytes]]:
+    """(attachments, pictures) of an email: the parts ``_eml`` names but doesn't open, and the
+    pictures its body shows, in order: picture parts outside the attachments (what the body
+    shows inline, as Outlook writes a pasted screenshot) and pictures an HTML part holds as
+    data: URLs. An email attached to it counts as one attachment, pictures and all."""
+    attached = list(msg.iter_attachments())
+    if msg.get_content_type() == "multipart/related":
+        # With no file attached Outlook puts the body's pictures beside it at the top:
+        # iter_attachments takes them for attachments.
+        attached = [p for p in attached
+                    if p.get_content_maintype() != "image" or p.get_content_disposition() == "attachment"]
+    skip = {id(p) for p in attached}
+    pictures: list[bytes] = []
+
+    def walk(part) -> None:
+        if id(part) in skip or part.get_content_type() == "message/rfc822":
+            return
+        if part.is_multipart():
+            for sub in part.iter_parts():
+                walk(sub)
+        elif part.get_content_maintype() == "image":
+            pictures.append(part.get_payload(decode=True) or b"")
+        elif part.get_content_type() == "text/html":
+            try:
+                html = part.get_content()
+            except Exception:
+                html = _decode(part.get_payload(decode=True) or b"")
+            pictures.extend(_data_url_pictures(html))
+
+    walk(msg)
+    return attached, pictures
 
 
 def _eml(src: Path | bytes) -> Extracted:
@@ -1022,8 +1085,16 @@ def _eml(src: Path | bytes) -> Extracted:
             content = _decode(body.get_payload(decode=True) or b"")
         text = html_to_text(content) if body.get_content_type() == "text/html" else content
     ex = Extracted(text="", kind="email")
-    attached = list(msg.iter_attachments())
-    ex.pictures_not_read = _body_pictures(msg, {id(part) for part in attached})
+    attached, shown = _email_parts(msg)
+    # The body's pictures go after its text, each distinct one once. There is no copy of an
+    # email to box them in, so where OCR read them isn't kept.
+    pictures = _Pictures(ex, keep_regions=False)
+    placed: set[bytes] = set()
+    for blob in shown:
+        key, found = pictures.text(blob)
+        if found and key not in placed:
+            placed.add(key)
+            text = text.rstrip() + "\n\n" + _marked(found)
     for part in attached:
         ex.attachments_skipped += 1
         # Underscores become spaces, as in file names, and the name stays on one line.
@@ -1032,9 +1103,12 @@ def _eml(src: Path | bytes) -> Extracted:
     ex.text = "\n".join(lines) + "\n\n" + text.strip()
     if ex.attachments_skipped:
         ex.notes.append(f"{ex.attachments_skipped} attachment(s) not processed. Save them into the matter folder to include them.")
-    if ex.pictures_not_read:
-        ex.notes.append(f"{ex.pictures_not_read} picture(s) in the email's body (pasted or inline) were not read: any "
-                        "text in them is not in the output. Check this file by hand.")
+    if ex.images_unread:
+        ex.notes.append(
+            f"{ex.images_unread} picture(s) in the email's body could not be read (a format OCR can't open, such as "
+            "SVG, a damaged picture, or one too large). Any text in them is not in the output: check this file by hand.")
+    if pictures.over_limit:
+        ex.notes.append(f"{pictures.over_limit} picture(s) past the first {MAX_DOCX_PICTURES} were not read.")
     return ex
 
 
@@ -1044,20 +1118,64 @@ _REL_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}
 
 
 def _marked(text: str) -> str:
-    """A Word picture's text, between its PICTURE_HEAD and PICTURE_END lines."""
+    """A picture's text (in a Word file or an email), between its PICTURE_HEAD and PICTURE_END lines."""
     return f"{PICTURE_HEAD}\n{text}\n{PICTURE_END}"
 
 
-class _DocxPictures:
-    """OCR for the pictures placed in a Word file. Each distinct picture is read once."""
+class _Pictures:
+    """OCR for the pictures inside a file: a Word file's, or those an email's body shows. Each
+    distinct picture is read once; one smaller than a line of text isn't read. One that can't
+    be opened is counted in ``ex.images_unread``."""
 
-    def __init__(self, ex: Extracted):
+    def __init__(self, ex: Extracted, keep_regions: bool = True):
         self.ex = ex
+        self.regions = ex.regions if keep_regions else None   # where OCR read each, for a redacted copy
         self.cache: dict[bytes, str] = {}          # picture bytes (hashed) -> its text
-        self.placed: set[tuple[int, str]] = set()  # (part, relationship id) already put in the text
-        self.linked = 0                            # linked to a file elsewhere, not stored in this one
         self.over_limit = 0
         self.read_count = 0
+
+    def text(self, blob: bytes) -> tuple[bytes, str]:
+        """(key, text): the picture's hash and what OCR read in it."""
+        key = hashlib.sha256(blob).digest()
+        if key not in self.cache:
+            self.cache[key] = self._ocr(blob, key)
+        return key, self.cache[key]
+
+    def _ocr(self, blob: bytes, key: bytes = b"") -> str:
+        from PIL import Image
+
+        try:
+            with Image.open(io.BytesIO(blob)) as img:
+                dpi = img.info.get("dpi")
+                if img.format == "WMF" and isinstance(dpi, (int, float)) and dpi < VECTOR_PICTURE_DPI:
+                    img.load(dpi=VECTOR_PICTURE_DPI)
+                width, height = img.size
+                if min(width, height) < DOCX_PICTURE_MIN_SIDE or width * height < DOCX_PICTURE_MIN_AREA:
+                    return ""
+                if self.read_count >= MAX_DOCX_PICTURES:
+                    self.over_limit += 1
+                    return ""
+                self.read_count += 1
+                text, _frames = _ocr_frames(img, self.regions, "picture", key)
+        except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+            # An old vector picture with no renderer here (EMF and WMF outside Windows), a damaged
+            # picture, or one too large to open. OCR engine errors are not caught: the file fails.
+            log.exception("a picture could not be opened (in a file read as %s)", self.ex.kind)
+            self.ex.images_unread += 1
+            return ""
+        text = text.strip()
+        if text:
+            self.ex.ocr_regions += 1
+        return text
+
+
+class _DocxPictures(_Pictures):
+    """OCR for the pictures placed in a Word file, where they sit."""
+
+    def __init__(self, ex: Extracted):
+        super().__init__(ex)
+        self.placed: set[tuple[int, str]] = set()  # (part, relationship id) already put in the text
+        self.linked = 0                            # linked to a file elsewhere, not stored in this one
 
     def under(self, element, part) -> list[str]:
         """Marked text of the pictures under an XML element, in document order."""
@@ -1087,38 +1205,7 @@ class _DocxPictures:
         if rel.is_external:
             self.linked += first
             return b"", ""
-        blob = rel.target_part.blob
-        key = hashlib.sha256(blob).digest()
-        if key not in self.cache:
-            self.cache[key] = self._ocr(blob, key)
-        return key, self.cache[key]
-
-    def _ocr(self, blob: bytes, key: bytes = b"") -> str:
-        from PIL import Image
-
-        try:
-            with Image.open(io.BytesIO(blob)) as img:
-                dpi = img.info.get("dpi")
-                if img.format == "WMF" and isinstance(dpi, (int, float)) and dpi < VECTOR_PICTURE_DPI:
-                    img.load(dpi=VECTOR_PICTURE_DPI)
-                width, height = img.size
-                if min(width, height) < DOCX_PICTURE_MIN_SIDE or width * height < DOCX_PICTURE_MIN_AREA:
-                    return ""
-                if self.read_count >= MAX_DOCX_PICTURES:
-                    self.over_limit += 1
-                    return ""
-                self.read_count += 1
-                text, _frames = _ocr_frames(img, self.ex.regions, "picture", key)
-        except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
-            # An old vector picture with no renderer here (EMF and WMF outside Windows), a damaged
-            # picture, or one too large to open. OCR engine errors are not caught: the file fails.
-            log.exception("a picture in a DOCX could not be opened")
-            self.ex.images_unread += 1
-            return ""
-        text = text.strip()
-        if text:
-            self.ex.ocr_regions += 1
-        return text
+        return self.text(rel.target_part.blob)
 
 
 def _docx(src: Path | bytes) -> Extracted:

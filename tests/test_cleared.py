@@ -631,7 +631,7 @@ def test_the_fingerprint_follows_the_schema_and_the_ocr_models_not_the_version(t
     bumped = pipeline._extractor_fingerprint()
     assert bumped != first and pipeline._earlier_fingerprints() == ()
     monkeypatch.undo()
-    assert extract.EXTRACT_SCHEMA == 3 and "rapidocr-onnxruntime" in extract.ocr_models_id()
+    assert extract.EXTRACT_SCHEMA == 4 and "rapidocr-onnxruntime" in extract.ocr_models_id()
     monkeypatch.setenv("REDACT_LOCAL_MODELS", str(tmp_path / "no models here"))
     without = pipeline._extractor_fingerprint()
     (tmp_path / "models").mkdir()
@@ -650,8 +650,8 @@ def test_a_cache_entry_written_by_0_4_0_is_taken_over_not_read_again(tmp_path, m
     src.write_text("Quentin Fakerton wrote about the lease.\n", encoding="utf-8")
     cache = tmp_path / "cache"
     cache.mkdir()
-    old, schema = pipeline._earlier_fingerprints()[2]   # [0] and [1]: schemas 2 and 1 (test_picture_text_as_ocr.py)
-    assert len(pipeline._earlier_fingerprints()) == 4 and schema == 1 and old != pipeline._extractor_fingerprint()
+    old, schema = pipeline._earlier_fingerprints()[3]   # [0] to [2]: schemas 3, 2 and 1 (test_eml_pictures.py)
+    assert len(pipeline._earlier_fingerprints()) == 5 and schema == 1 and old != pipeline._extractor_fingerprint()
     old_key = hashlib.sha256(old.encode() + src.read_bytes()).hexdigest()
     with (cache / f"{old_key}.pkl").open("wb") as fh:
         pickle.dump(extract.extract(src), fh)
@@ -665,6 +665,6 @@ def test_a_cache_entry_written_by_0_4_0_is_taken_over_not_read_again(tmp_path, m
     # Under any other schema an old entry is not recognized: the file is read again.
     with (cache / f"{old_key}.pkl").open("wb") as fh:
         pickle.dump(ex, fh)
-    monkeypatch.setattr(extract, "EXTRACT_SCHEMA", 4)
+    monkeypatch.setattr(extract, "EXTRACT_SCHEMA", 5)
     pipeline._extract_cached(src, cache, pipeline._extractor_fingerprint(), set())
     assert len(calls) == 1 and (cache / f"{old_key}.pkl").is_file()

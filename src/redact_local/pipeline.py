@@ -691,11 +691,11 @@ def _extractor_fingerprint() -> str:
 # Schema 1 is by definition the text 0.4.0 yields, so a cache entry written under one of
 # these holds exactly what schema 1 would read. Each later schema reads only some files
 # differently (extract.py: schema 2 a PDF with a split text layer over a full-page picture,
-# schema 3 a Word file with pictures), so an entry written under one of these, or under schema
-# 1 or 2 itself, is taken over (_extract_cached) for a file no later schema reads differently
-# (extract.same_as_schema) instead of the file being read again. Entries written by any other
-# code are not recognized and are read again once. Delete this, and the lines that use it, when
-# EXTRACT_SCHEMA leaves 3.
+# schema 3 a Word file with pictures, schema 4 an email whose body shows a picture), so an
+# entry written under one of these, or under schema 1, 2 or 3 itself, is taken over
+# (_extract_cached) for a file no later schema reads differently (extract.same_as_schema)
+# instead of the file being read again. Entries written by any other code are not recognized
+# and are read again once. Delete this, and the lines that use it, when EXTRACT_SCHEMA leaves 4.
 _FINGERPRINTS_0_4_0 = {
     False: ("a551d9558385a0a8", "d1b86ac900ba0222"),
     True: ("aaaedbc463e48899", "71947d87f6bef659"),
@@ -704,18 +704,18 @@ _FINGERPRINTS_0_4_0 = {
 
 def _earlier_fingerprints() -> tuple[tuple[str, int], ...]:
     """(fingerprint, schema) of earlier code whose cached extractions may still be good (see
-    above), newest first: schema 2's and schema 1's under today's OCR models, then 0.4.0's
+    above), newest first: schema 3's, 2's and 1's under today's OCR models, then 0.4.0's
     (schema 1; default models only). ``_extract_cached`` takes one over only for a file
     ``extract.same_as_schema`` clears for its schema."""
     import hashlib
 
     from redact_local import extract as ex
 
-    if ex.EXTRACT_SCHEMA != 3:
+    if ex.EXTRACT_SCHEMA != 4:
         return ()
-    # Schema 1's and 2's fingerprints name the models (ocr_models_id), so they serve any set.
+    # Schema 1's to 3's fingerprints name the models (ocr_models_id), so they serve any set.
     found = tuple((hashlib.sha256(f"extract schema {n}; {ex.ocr_models_id()}".encode()).hexdigest()[:16], n)
-                  for n in (2, 1))
+                  for n in (3, 2, 1))
     # 0.4.0 read with the default models only: under another set its entries are other text.
     if ex.ocr_models() != ocrmodels.DEFAULT:
         return found
@@ -761,10 +761,7 @@ def _extract_cached(p: Path, cache_dir: Path, fingerprint: str, used: set[str]):
             with path.open("rb") as fh:
                 ex = pickle.load(fh)
             ex.notes = list(ex.notes)
-            # An email read before its body's pictures were counted: read again, so the count and
-            # its note show. Cheap (emails aren't OCR'd), and the text comes out the same.
-            if not (ex.kind == "email" and "pictures_not_read" not in vars(ex)):
-                return ex
+            return ex
         except Exception:   # damaged or from another Python: read the file again
             log.warning("cached extraction unreadable; reading the file again")
     ex = extract(p)
@@ -1532,7 +1529,7 @@ def _header(profile: str, fr: FileResult) -> str:
         how += f", {ex.pages} page(s)" + (f", {ex.ocr_pages} OCR'd" if ex.ocr_pages else "")
     elif ex.kind == "image":
         how += ", OCR"
-    elif ex.kind == "docx" and ex.ocr_regions:
+    elif ex.kind in ("docx", "email") and ex.ocr_regions:
         how += f", {ex.ocr_regions} picture(s) OCR'd"
     return f"[redact-local {build()} | profile: {profile} | source: {how} | {len(fr.analysis.spans)} redaction(s)]\n\n"
 
@@ -1589,13 +1586,10 @@ def _summary(profile, results: list[FileResult], skipped, registry: Registry, bl
             "attachments_read": sum(fr.extracted.attachments for fr in ok),
             "attachments_failed": sum(fr.extracted.attachments_failed for fr in ok),
             "attachments_not_processed": sum(fr.extracted.attachments_skipped for fr in ok),
-            # Pictures inside Word files that couldn't be opened: their text is not in the output.
+            # Pictures inside Word files or email bodies that couldn't be opened: their text is not
+            # in the output.
             "pictures_unread": sum(fr.extracted.images_unread for fr in ok),
             "pictures_unread_files": sum(1 for fr in ok if fr.extracted.images_unread),
-            # Pictures an email's body shows (pasted or inline), which aren't read: their text is
-            # not in the output either.
-            "pictures_not_read": sum(fr.extracted.pictures_not_read for fr in ok),
-            "pictures_not_read_files": sum(1 for fr in ok if fr.extracted.pictures_not_read),
         },
         "pages": {
             "pdf_pages": sum(fr.extracted.pages for fr in ok if fr.extracted.kind == "pdf"),

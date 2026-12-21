@@ -450,8 +450,8 @@ either end comes off. In typed text, a "name" made only of one- or two-letter lo
 ("de", "la el"), which a PDF text layer that splits its words apart produces, is dropped too.
 A first name that is also a word ("Miles", "Will") is the word right after a number ("60,000 Miles").
 
-**OCR'd text** (photos, scanned pages, and pictures inside Word files and on PDF text pages)
-gets three more rules, because handwriting and photographed forms defeat exact matching:
+**OCR'd text** (photos, scanned pages, and pictures inside Word files, on PDF text pages and in
+email bodies) gets three more rules, because handwriting and photographed forms defeat exact matching:
 
 - A form field with a label in capitals ("NAME", "CUSTOMER", "ADDRESS", "STREET") has the
   rest of its line redacted, as a person or an address. Anywhere, a label with a colon
@@ -950,16 +950,17 @@ taken over as they are instead of being read again (under the default `ocr_model
 0.4.0 read with those). Schema 2 reads a PDF page whose text
 layer is split into scraps over a full-page picture by OCR (below). Schema 3 ends the text read
 from each picture in a Word file with an `[end of text in embedded image]` line, so the OCR
-rules stop where the typed text resumes (below). Every other file reads as before, so its
-entry from 0.4.0 or schema 1 or 2 is taken over and only the files a later schema reads
-differently are read again: under schema 3, Word files with any picture in them and PDFs with
-attached files (one may be such a Word file). A cleared Word file whose pictures held text
-re-opens as read differently. With the OCR rules, picture text can also lose a little
-redaction: a one- or two-letter lower-case word at either end of a name the model found
-("lily wu") is taken for OCR noise, as on a scanned page. A cleared file where that happens
-(a Word file or a PDF with such a picture) re-opens as less redacted. Until a run writes
-them again, `check` reads Word outputs from before schema 3 as before: their picture text as
-typed text, since it has no end line.
+rules stop where the typed text resumes (below). Schema 4 OCRs the pictures an email's body
+shows (below), between the same two lines. Every other file reads as before, so its entry from
+0.4.0 or schema 1, 2 or 3 is taken over and only the files a later schema reads differently are
+read again: under schema 4, Word files with any picture in them (from before schema 3), emails
+whose body shows any picture, and PDFs with attached files (one may be such a Word file or
+email). A cleared Word file or email whose pictures held text re-opens as read differently.
+With the OCR rules, picture text can also lose a little redaction: a one- or two-letter
+lower-case word at either end of a name the model found ("lily wu") is taken for OCR noise, as
+on a scanned page. A cleared file where that happens (a Word file or a PDF with such a picture)
+re-opens as less redacted. Until a run writes them again, `check` reads Word outputs from
+before schema 3 as before: their picture text as typed text, since it has no end line.
 
 The files: `_redact\manifest.json` gains a `sources` map (per source file: SHA-256 of the
 original and of its text, the redacted intervals as text offsets, the intervals that show
@@ -1180,10 +1181,17 @@ venv, so lift it while updating packages).
   [Check key.csv for look-alike variants](#check-keycsv-for-look-alike-variants).
 - EML attachments are named, not opened: save them into the matter folder to include them.
   Pictures the body shows (a screenshot pasted into the email, an inline picture, a picture
-  carried in the HTML itself) aren't read either. The run prints how many ("Pictures in email
-  bodies not read") and the review sheet's Files table names the emails: any text in those
-  pictures is not in the output, so check those emails by hand. An email read by an earlier
-  version is read again once to count them; its text comes out the same.
+  carried in the HTML itself) *are* OCR'd, as a Word file's pictures are: each distinct one
+  once, after the body text, from a `[text in embedded image]` line to an
+  `[end of text in embedded image]` line, with the OCR rules. Pictures smaller than a line of
+  text (spacers, tracking pixels) are skipped, and pictures linked from the web aren't fetched.
+  A signature's logo is read too, so its words show in the output. When Outlook saves an email
+  with no file attached, a pasted screenshot sits beside the body rather than inside it; it is
+  read as one of the body's pictures, not listed as an attachment. A picture that can't be
+  opened (SVG, a damaged one) is counted with the Word files' pictures below, and the review
+  sheet's Files table names the email: check it by hand. A picture sent as a part of its own
+  beside the text (attached as a file, or as some phones and Apple Mail send photos) is still
+  listed as an attachment and not opened.
   Files attached to a PDF (a PDF Portfolio's documents, whose only page is usually a cover
   sheet, and paperclip attachments on a page) *are* read if they're a supported type. The
   rest are counted as "not opened"; one that can't be read makes the run partial (exit 4).
