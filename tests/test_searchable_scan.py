@@ -210,7 +210,7 @@ def test_earlier_cache_entries_are_taken_over_unless_today_reads_the_file_differ
     def fingerprint(n):
         return hashlib.sha256(f"extract schema {n}; {extract.ocr_models_id()}".encode()).hexdigest()[:16]
 
-    assert pipeline._earlier_fingerprints()[:3] == ((fingerprint(3), 3), (fingerprint(2), 2), (fingerprint(1), 1))
+    assert pipeline._earlier_fingerprints()[:5] == tuple((fingerprint(n), n) for n in (5, 4, 3, 2, 1))
     cache = tmp_path / "cache"
     cache.mkdir()
     note = tmp_path / "note.txt"

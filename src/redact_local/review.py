@@ -230,11 +230,12 @@ a name field or a signature line. Read every one.</p>
                     bits.append(f"{ex.attachments} attached file(s) read")
                 if ex.attachments_failed:
                     bits.append(f"{ex.attachments_failed} attached file(s) could not be read")
-            elif ex.kind == "docx":
-                if ex.ocr_regions:
-                    bits.append(f"{ex.ocr_regions} picture(s) OCR'd")
-                if ex.images_unread:
-                    bits.append(f"{ex.images_unread} picture(s) could not be read")
+            elif ex.kind in ("docx", "email") and ex.ocr_regions:
+                bits.append(f"{ex.ocr_regions} picture(s) OCR'd")
+            unread = getattr(ex, "images_unread", 0)
+            if unread:
+                where = " in attached files" if ex.kind == "pdf" else ""
+                bits.append(f"{unread} picture(s){where} could not be read")
             cp = getattr(f, "copy", None)
             if cp is not None:
                 if cp.status == "written":

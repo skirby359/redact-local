@@ -450,8 +450,8 @@ either end comes off. In typed text, a "name" made only of one- or two-letter lo
 ("de", "la el"), which a PDF text layer that splits its words apart produces, is dropped too.
 A first name that is also a word ("Miles", "Will") is the word right after a number ("60,000 Miles").
 
-**OCR'd text** (photos, scanned pages) gets three more rules, because handwriting and
-photographed forms defeat exact matching:
+**OCR'd text** (photos, scanned pages, and pictures inside Word files, on PDF text pages and in
+email bodies) gets three more rules, because handwriting and photographed forms defeat exact matching:
 
 - A form field with a label in capitals ("NAME", "CUSTOMER", "ADDRESS", "STREET") has the
   rest of its line redacted, as a person or an address. Anywhere, a label with a colon
@@ -956,9 +956,20 @@ text page spells out one letter at a time (letters in a form's boxes) as words (
 reads a searchable scan's page by OCR (a hidden text layer, below), and OCRs a picture on a
 page turned by its `/Rotate` (a scan saved sideways and shown upright) where the page shows it;
 before, the crop OCR'd could be another part of the page, so a name in that picture went
-unread. Every other file reads as under schema 1, so an entry made under schema 1, 2 or 3 is
-taken over for it and only the PDFs a later schema reads differently are read again. Telling
-which those are opens each PDF and reads its text layer, without OCR.
+unread. Schema 5 ends the text read from each picture in a Word file with an
+`[end of text in embedded image]` line, so the OCR rules stop where the typed text resumes
+(below). Schema 6 OCRs the pictures an email's body shows (below), between the same two lines.
+Every other file reads as before, so its entry from 0.4.0 or schema 1 to 5 is taken over and
+only the files a later schema reads differently are read again: the PDFs schemas 2 to 4 read
+differently (telling which those are opens each PDF and reads its text layer, without OCR),
+Word files with any picture in them (from before schema 5), emails whose body shows any
+picture (from before schema 6), and PDFs with attached files (one may be such a Word file or
+email). A cleared Word file or email whose pictures held text re-opens as read differently.
+With the OCR rules, picture text can also lose a little redaction: a one- or two-letter
+lower-case word at either end of a name the model found ("lily wu") is taken for OCR noise, as
+on a scanned page. A cleared file where that happens (a Word file or a PDF with such a picture)
+re-opens as less redacted. Until a run writes them again, `check` reads Word outputs from
+before schema 5 as before: their picture text as typed text, since it has no end line.
 
 The files: `_redact\manifest.json` gains a `sources` map (per source file: SHA-256 of the
 original and of its text, the redacted intervals as text offsets, the intervals that show
@@ -1178,6 +1189,18 @@ venv, so lift it while updating packages).
   placeholders. They aren't merged automatically. See
   [Check key.csv for look-alike variants](#check-keycsv-for-look-alike-variants).
 - EML attachments are named, not opened: save them into the matter folder to include them.
+  Pictures the body shows (a screenshot pasted into the email, an inline picture, a picture
+  carried in the HTML itself) *are* OCR'd, as a Word file's pictures are: each distinct one
+  once, after the body text, from a `[text in embedded image]` line to an
+  `[end of text in embedded image]` line, with the OCR rules. Pictures smaller than a line of
+  text (spacers, tracking pixels) are skipped, and pictures linked from the web aren't fetched.
+  A signature's logo is read too, so its words show in the output. When Outlook saves an email
+  with no file attached, a pasted screenshot sits beside the body rather than inside it; it is
+  read as one of the body's pictures, not listed as an attachment. A picture that can't be
+  opened (SVG, a damaged one) is counted with the Word files' pictures below, and the review
+  sheet's Files table names the email: check it by hand. A picture sent as a part of its own
+  beside the text (attached as a file, or as some phones and Apple Mail send photos) is still
+  listed as an attachment and not opened.
   Files attached to a PDF (a PDF Portfolio's documents, whose only page is usually a cover
   sheet, and paperclip attachments on a page) *are* read if they're a supported type. The
   rest are counted as "not opened"; one that can't be read makes the run partial (exit 4).
@@ -1226,13 +1249,16 @@ venv, so lift it while updating packages).
   as well as boxing their layer.
 - DOCX: everything that holds text is read (see [What gets detected](#what-gets-detected)),
   but not embedded objects (an embedded spreadsheet, a chart's data). Pictures placed in the file
-  (a screenshot pasted under a caption) are OCR'd where they sit and marked
-  `[text in embedded image]`; pictures smaller than a line of text are skipped. A picture in
+  (a screenshot pasted under a caption) are OCR'd where they sit, from a
+  `[text in embedded image]` line to an `[end of text in embedded image]` line; pictures
+  smaller than a line of text are skipped. A picture in
   an old vector format (EMF, WMF) is read only where the imaging library can render it,
   which is on Windows. One that can't be opened is counted, the run prints how many, and
   the review sheet's Files table names the file: its text isn't in the output, so check
-  that file by hand. Text read from a picture gets the ordinary rules, not the extra ones
-  for scanned pages (form labels, names the OCR misspelled).
+  that file by hand. Text read from a picture gets the OCR rules for scanned pages (form
+  labels, names the OCR misspelled), and the typed text after it doesn't. The same holds for
+  a picture on a PDF text page: it is read after the page's text layer, so its text runs to
+  the end of the page and needs no end line.
 - Licence plates are found only beside a label. A plate in a column of a form whose header
   row lists several labels ("COLOR LICENSE NO. MILEAGE") can't be tied to its column.
 - Email display names: a person's name made of business words ("Rose Law") is left to the

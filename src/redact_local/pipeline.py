@@ -689,15 +689,16 @@ def _extractor_fingerprint() -> str:
 # docxml.py, the Cyrillic model's file name), by whether the Cyrillic model is installed:
 # first with the three files checked out with CRLF line endings (git on Windows), then LF.
 # Schema 1 is by definition the text 0.4.0 yields, so a cache entry written under one of
-# these holds exactly what schema 1 would read. Schema 2 reads every file as schema 1 did
-# except a PDF with a split text layer over a full-page picture, and schema 3 every file as
-# schema 2 did except a PDF that spells words out one letter at a time, and schema 4 every
-# file as schema 3 did except a PDF with a searchable scan's page (a hidden text layer) or a
-# picture on a page turned by its /Rotate. So an entry written under one of these, or under
-# schema 1, 2 or 3 itself, is taken over (_extract_cached) for any file today's schema reads
-# the same way, instead of the file being read again. Entries written by any other code are
-# not recognized and are read again once. Delete this, and the lines that use it, when
-# EXTRACT_SCHEMA leaves 4.
+# these holds exactly what schema 1 would read. Each later schema reads only some files
+# differently (extract.py): schema 2 a PDF with a split text layer over a full-page picture,
+# schema 3 a PDF that spells words out one letter at a time, schema 4 a PDF with a searchable
+# scan's page (a hidden text layer) or a picture on a page turned by its /Rotate, schema 5 a
+# Word file with pictures, schema 6 an email whose body shows a picture (5 and 6 also a PDF
+# with files attached). So an entry written under one of these, or under schema 1 to 5 itself,
+# is taken over (_extract_cached) for a file no later schema reads differently
+# (extract.same_as_schema) instead of the file being read again. Entries written by any other
+# code are not recognized and are read again once. Delete this, and the lines that use it,
+# when EXTRACT_SCHEMA leaves 6.
 _FINGERPRINTS_0_4_0 = {
     False: ("a551d9558385a0a8", "d1b86ac900ba0222"),
     True: ("aaaedbc463e48899", "71947d87f6bef659"),
@@ -706,18 +707,18 @@ _FINGERPRINTS_0_4_0 = {
 
 def _earlier_fingerprints() -> tuple[tuple[str, int], ...]:
     """(fingerprint, schema) of earlier code whose cached extractions may still be good (see
-    above): schema 3's, 2's and 1's under today's OCR models, then 0.4.0's (schema 1, default
-    models only). ``_extract_cached`` takes one over only for a file
-    ``extract.same_as_schema`` clears for that schema."""
+    above), newest first: schema 5's to 1's under today's OCR models, then 0.4.0's (schema 1,
+    default models only). ``_extract_cached`` takes one over only for a file
+    ``extract.same_as_schema`` clears for its schema."""
     import hashlib
 
     from redact_local import extract as ex
 
-    if ex.EXTRACT_SCHEMA != 4:
+    if ex.EXTRACT_SCHEMA != 6:
         return ()
-    # Schema 1's, 2's and 3's fingerprints name the models (ocr_models_id), so they serve any set.
+    # Schema 1's to 5's fingerprints name the models (ocr_models_id), so they serve any set.
     earlier = tuple((hashlib.sha256(f"extract schema {n}; {ex.ocr_models_id()}".encode()).hexdigest()[:16], n)
-                    for n in (3, 2, 1))
+                    for n in (5, 4, 3, 2, 1))
     # 0.4.0 read with the default models only: under another set its entries are other text.
     if ex.ocr_models() != ocrmodels.DEFAULT:
         return earlier
@@ -743,9 +744,9 @@ def _extract_cached(p: Path, cache_dir: Path, fingerprint: str, used: set[str]):
     used.add(key)
     path = cache_dir / f"{key}.pkl"
     if not path.is_file() and fingerprint == _extractor_fingerprint():
-        # Written under an earlier schema (by 0.4.0 or later): the same text unless the file is a
-        # PDF a later schema reads differently, so the entry is renamed to today's key rather
-        # than the file being read (and OCR'd) again.
+        # Written under an earlier schema (by 0.4.0 or later): the same text unless a later
+        # schema reads the file differently, so the entry is renamed to today's key rather than
+        # the file being read (and OCR'd) again.
         from redact_local.extract import same_as_schema
 
         for old, schema in _earlier_fingerprints():
@@ -1531,7 +1532,7 @@ def _header(profile: str, fr: FileResult) -> str:
         how += f", {ex.pages} page(s)" + (f", {ex.ocr_pages} OCR'd" if ex.ocr_pages else "")
     elif ex.kind == "image":
         how += ", OCR"
-    elif ex.kind == "docx" and ex.ocr_regions:
+    elif ex.kind in ("docx", "email") and ex.ocr_regions:
         how += f", {ex.ocr_regions} picture(s) OCR'd"
     return f"[redact-local {build()} | profile: {profile} | source: {how} | {len(fr.analysis.spans)} redaction(s)]\n\n"
 
@@ -1588,7 +1589,8 @@ def _summary(profile, results: list[FileResult], skipped, registry: Registry, bl
             "attachments_read": sum(fr.extracted.attachments for fr in ok),
             "attachments_failed": sum(fr.extracted.attachments_failed for fr in ok),
             "attachments_not_processed": sum(fr.extracted.attachments_skipped for fr in ok),
-            # Pictures inside Word files that couldn't be opened: their text is not in the output.
+            # Pictures inside Word files or email bodies that couldn't be opened: their text is not
+            # in the output.
             "pictures_unread": sum(fr.extracted.images_unread for fr in ok),
             "pictures_unread_files": sum(1 for fr in ok if fr.extracted.images_unread),
         },
