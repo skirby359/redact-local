@@ -699,24 +699,12 @@ def _pdf_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResul
 
 def _page_chars(page, flags) -> tuple[str, list]:
     """The page's text as one string (lines joined by newlines), and each character's box
-    with its line number (None for the joins)."""
-    chars: list[str] = []
-    rects: list = []
-    line_no = 0
-    raw = page.get_text("rawdict", flags=flags)
-    for block in raw.get("blocks", []):
-        for line in block.get("lines", []):
-            got = False
-            for span in line.get("spans", []):
-                for ch in span.get("chars", []):
-                    chars.append(ch["c"])
-                    rects.append((line_no, ch["bbox"]))
-                    got = True
-            if got:
-                chars.append("\n")
-                rects.append(None)
-                line_no += 1
-    return "".join(chars), rects
+    with its line number (None for the joins). Words spelled out one letter at a time read
+    as words, as extraction reads them (extract.layer_chars)."""
+    from redact_local.extract import layer_chars
+
+    chars, _changed = layer_chars(page, flags)
+    return "".join(ch.c for ch in chars), [None if ch.bbox is None else (ch.line, ch.bbox) for ch in chars]
 
 
 def _line_boxes(rects) -> list:
