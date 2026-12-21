@@ -133,6 +133,8 @@ _NOT_NAME_AFTER = re.compile(
     r"|Hospital|Center|Centre|Deed|Garden|Gardens|Program|Fund|Act|Agreement|Foundation|Group|Inc|LLC"
     r"|Corp|Company)\b)"
 )
+# A count right before it: "60,000 Miles", "3 Grant Deeds". Not a list number ("1. Will").
+_COUNT_BEFORE = re.compile(r"\d(?:[\d,.]*\d)?[ \t]+$")
 _SPEECH_AFTER = re.compile(
     r"[ \t]+(?:said|says|wrote|writes|called|calls|asked|asks|told|tells|replied|replies|emailed|texted"
     r"|mentioned|agreed|confirmed|explained|noted)\b"
@@ -211,6 +213,68 @@ def ocr_person_core(text: str, start: int, end: int) -> tuple[int, int]:
     return _trim(text, toks[0][0], toks[-1][1])
 
 
+def typed_person_core(text: str, start: int, end: int) -> tuple[int, int]:
+    """A name the model found in typed text, without a number run into its ends ("Fakerton
+    2031-01-02" -> "Fakerton"); empty if it is only scraps of one or two lower-case letters
+    ("de", "la el"), which is what a text layer that splits its words apart gives the model.
+
+    Less than ``ocr_person_core`` takes off: typed text is read as written, so a stray
+    lower-case letter or a name typed in lower case ("lily wu") stays."""
+    toks = [m.span() for m in _TOKEN.finditer(text, start, end)]
+
+    def number(a: int, b: int) -> bool:
+        tok = text[a:b]
+        return sum(c.isdigit() for c in tok) >= 4 or not any(c.isalpha() for c in tok)
+
+    def scrap(a: int, b: int) -> bool:
+        core = text[a:b].strip(".,;:'’\"()")
+        return core.isalpha() and core.islower() and len(core) <= 2
+
+    while toks and number(*toks[-1]):
+        toks.pop()
+    while toks and number(*toks[0]):
+        toks.pop(0)
+    if not toks or all(scrap(*t) for t in toks):
+        return start, start
+    return _trim(text, toks[0][0], toks[-1][1])
+
+
+# Words that label a party or a field on a form, which the model sweeps into the name beside
+# them ("Quentin Fakerton Co-Buyer", "Purchaser QUENTIN FAKERTON Phone"). Left out: labels that
+# are also surnames often enough to matter (Sellers, Lender, Street).
+PERSON_LABELS = frozenset("""
+    buyer buyers co-buyer co-buyers cobuyer purchaser purchasers co-purchaser seller dealer creditor
+    seller-creditor lienholder lessee lessor borrower co-borrower cosigner co-signer applicant
+    co-applicant guarantor owner owners co-owner salesperson salesman customer witness notary
+    name address phone telephone tel cell mobile fax email e-mail signature signatures sign signs
+    signed initials date dated title printed
+""".split())
+
+
+def _is_label(token: str) -> bool:
+    t = token.strip(".,;:*#()[]\"'“”").lower()
+    for end in ("'s", "’s"):
+        if t.endswith(end):
+            t = t[: -len(end)]
+    parts = [p for p in t.split("/") if p]
+    return bool(parts) and all(p in PERSON_LABELS for p in parts)
+
+
+def person_label_core(text: str, start: int, end: int) -> tuple[int, int]:
+    """A name the model found, without the form labels at its ends ("Buyer Quentin Fakerton
+    Co-Buyer" -> "Quentin Fakerton"), so it gets the same placeholder and names.txt line as
+    the name alone. A label comes off only while two words of the name are left ("Kimiko
+    Date" stays whole). Empty if the span is only labels ("Purchaser's Signature")."""
+    toks = [m.span() for m in _TOKEN.finditer(text, start, end)]
+    if toks and all(_is_label(text[a:b]) for a, b in toks):
+        return start, start
+    while len(toks) > 2 and _is_label(text[slice(*toks[-1])]):
+        toks.pop()
+    while len(toks) > 2 and _is_label(text[slice(*toks[0])]):
+        toks.pop(0)
+    return _trim(text, toks[0][0], toks[-1][1]) if toks else (start, start)
+
+
 def _word_name_position(text: str, a: int, b: int) -> bool | None:
     """Whether the capitalized word at text[a:b] sits where a name goes.
 
@@ -226,6 +290,8 @@ def _word_name_position(text: str, a: int, b: int) -> bool | None:
     before, after = text[line_start:a], text[b:line_end]
     if _LINE_START.match(before) and not after.strip(" \t.,!"):
         return True if _CLOSING.match(_line_above(text, line_start)) else None
+    if _COUNT_BEFORE.search(before):
+        return False
     if _NOT_NAME_AFTER.match(after):
         return False
     prev_word = re.search(r"([^\W\d_]+)[^\w\n]*$", before)
@@ -839,14 +905,21 @@ class Engine:
                     for a, b in model_person_parts(text, start, end):
                         candidates.append(Span(a, b, cat, detector, ident_for(cat, text[a:b]), priority=prio))
                     continue
-                if cat == "PERSON" and name == "SpacyRecognizer" and any(a <= start < b for a, b in ocr):
-                    start, end = ocr_person_core(text, start, end)
+                if cat == "PERSON" and name == "SpacyRecognizer":
+                    if any(a <= start < b for a, b in ocr):
+                        start, end = ocr_person_core(text, start, end)
+                    else:
+                        start, end = typed_person_core(text, start, end)
+                    if end > start:
+                        start, end = person_label_core(text, start, end)
                     if end <= start:
                         continue
                 candidates.append(Span(start, end, cat, detector, ident_for(cat, text[start:end]), priority=prio))
             for a, b in mc.capitals:
-                candidates.append(Span(offset + a, offset + b, "PERSON", "spaCy NER (capitals)",
-                                       ident_for("PERSON", text[offset + a:offset + b]), priority=P_PERSON))
+                a, b = person_label_core(text, offset + a, offset + b)
+                if b > a:
+                    candidates.append(Span(a, b, "PERSON", "spaCy NER (capitals)",
+                                           ident_for("PERSON", text[a:b]), priority=P_PERSON))
 
         # Our regexes
         for detector in patterns.ALL:
