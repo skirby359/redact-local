@@ -70,6 +70,19 @@ def test_a_pdf_picture_s_text_is_an_ocr_range_to_the_end_of_its_page(tmp_path):
     assert "page one" not in ocr and "page two" not in ocr and "attached note" not in ocr
 
 
+def test_picture_text_whose_end_is_not_known_stays_typed():
+    head, end = extract.PICTURE_HEAD, extract.PICTURE_END
+    # A Word file's output written before the end marker existed (check can read one).
+    old_word = f"Typed caption\n{head}\nReply from Fakertn\nTyped note after it"
+    assert detect.ocr_ranges(old_word) == []
+    word = f"Typed caption\n{head}\nReply from Fakertn\n{end}\nTyped note after it"
+    assert covered(word) == "Reply from Fakertn"
+    # On a PDF page a picture's text runs to the next picture, page or attached file.
+    pdf = (f"--- page 1 ---\nTyped letter\n{head}\nReply from Fakertn\n{head}\nCUSTOMER Qventin\n\n"
+           "--- page 2 ---\nTyped page two\n\n--- attached file 1 ---\nTyped attachment")
+    assert covered(pdf) == "Reply from Fakertn\nCUSTOMER Qventin\n"
+
+
 # ── what the run redacts ──
 
 def test_a_misread_name_in_a_word_picture_is_redacted(matter, tmp_path):

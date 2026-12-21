@@ -957,7 +957,9 @@ attached files (one may be such a Word file). A cleared Word file whose pictures
 re-opens as read differently. With the OCR rules, picture text can also lose a little
 redaction: a one- or two-letter lower-case word at either end of a name the model found
 ("lily wu") is taken for OCR noise, as on a scanned page. A cleared file where that happens
-(a Word file or a PDF with such a picture) re-opens as less redacted.
+(a Word file or a PDF with such a picture) re-opens as less redacted. Until a run writes
+them again, `check` reads Word outputs from before schema 3 as before: their picture text as
+typed text, since it has no end line.
 
 The files: `_redact\manifest.json` gains a `sources` map (per source file: SHA-256 of the
 original and of its text, the redacted intervals as text offsets, the intervals that show

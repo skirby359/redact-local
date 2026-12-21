@@ -97,7 +97,7 @@ _IRREGULAR_PLURALS = {"children": "child", "women": "woman", "men": "man", "peop
 _OCR_MARK = re.compile(r"^\[OCR\]\n", re.M)
 # Text OCR'd from a picture on a PDF text page or in a Word file, and where it can end: its end
 # marker (a Word file goes on with typed text), the next picture, PDF page or attached file (a
-# PDF page's pictures come after its text layer), or the end.
+# PDF page's pictures come after its text layer), or the end. The end marker comes first.
 _PICTURE_MARK = re.compile("^" + re.escape(PICTURE_HEAD) + r"\n", re.M)
 _PICTURE_ENDS = ("\n" + PICTURE_END, "\n" + PICTURE_HEAD, "\n--- page ", "\n--- attached file ")
 _WORD = re.compile(r"[^\W\d_]+")
@@ -440,14 +440,21 @@ def cyrillic_names(text: str) -> list[tuple[int, int]]:
 def ocr_ranges(text: str) -> list[tuple[int, int]]:
     """Where the OCR'd text is, in order: from each "[OCR]" line to the next page break or the
     end, and from each line that heads a picture's text (``extract.PICTURE_HEAD``) to the first
-    of ``_PICTURE_ENDS`` after it."""
+    of ``_PICTURE_ENDS`` after it.
+
+    A picture's text counts only where its end is known: it ends at its end marker, or it sits
+    on a PDF page. Otherwise it stays typed text, as it was before the end marker existed: a
+    Word file's output written by an older version (which ``check`` may read) has no end
+    marker, and its typed text goes on after the picture."""
     out = []
     for m in _OCR_MARK.finditer(text):
         nxt = text.find("\n--- page ", m.end())
         out.append((m.end(), len(text) if nxt < 0 else nxt))
     for m in _PICTURE_MARK.finditer(text):
-        ends = [e for e in (text.find(s, m.end()) for s in _PICTURE_ENDS) if e >= 0]
-        out.append((m.end(), min(ends, default=len(text))))
+        ends = [(e, k) for k, s in enumerate(_PICTURE_ENDS) if (e := text.find(s, m.end())) >= 0]
+        end, k = min(ends, default=(len(text), -1))
+        if k == 0 or text.rfind("--- page ", 0, m.start()) >= 0:
+            out.append((m.end(), end))
     # A PDF's last scanned page runs on over its attached files, which can hold pictures: one range.
     merged: list[tuple[int, int]] = []
     for a, b in sorted(out):
