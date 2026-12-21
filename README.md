@@ -952,8 +952,11 @@ out differently. Schema 1 is the text 0.4.0 yields, so cache entries written by 
 taken over as they are instead of being read again (under the default `ocr_models` only:
 0.4.0 read with those). Schema 2 reads a PDF page whose text
 layer is split into scraps over a full-page picture by OCR (below), and schema 3 a searchable
-scan's page (a hidden text layer, below); every other file reads as under schema 1, so its
-schema-1 or schema-2 entry is taken over too and only those PDFs are read again.
+scan's page (a hidden text layer, below). Schema 3 also OCRs a picture on a page turned by its
+`/Rotate` (a scan saved sideways and shown upright) where the page shows it; before, the crop
+OCR'd could be another part of the page, so a name in that picture went unread. Every other
+file reads as under schema 1, so its schema-1 or schema-2 entry is taken over too and only
+those PDFs are read again.
 
 The files: `_redact\manifest.json` gains a `sources` map (per source file: SHA-256 of the
 original and of its text, the redacted intervals as text offsets, the intervals that show
@@ -1224,7 +1227,8 @@ venv, so lift it while updating packages).
   read-back withholds a copy where one missed); a value split across two Word paragraphs isn't found in the copy (the read-back
   withholds it); in a PDF copy's text layer the placeholders come after the page's other
   text, so read the `.txt` for the text in order; PDF comments and form fields aren't in the
-  copy (nor in the text); a rotated PDF page with a picture to black out gets no copy.
+  copy (nor in the text). On a PDF page turned by its `/Rotate`, a box's placeholder label is
+  written along the page as stored, so it can show sideways.
 - English, plus the Cyrillic rules above. Cyrillic detection is rule-based: a name at the
   start of a sentence with no surname or patronymic ending and not on the first-name list
   ("Петров ответил") can be left in, and so can names in ALL CAPS. Put the person in
@@ -1247,7 +1251,9 @@ placeholder stability across files and reruns, redacted file names, OCR on a ren
 Cyrillic OCR and Cyrillic names (the OCR tests skip when the model isn't installed), the
 OCR model sets (the setting, the cache fingerprint per set, a set that isn't installed or
 whose file differs, and reading, redacting and blacking out with PP-OCRv6 when it is installed),
-PDF text layer and scanned-page fallback, searchable scans and split text layers read once, files attached to PDFs (portfolios, paperclips,
+PDF text layer and scanned-page fallback, searchable scans and split text layers read once,
+pages turned by `/Rotate` (a picture OCR'd, a split layer found, a picture's name blacked out in
+the copy, an exhibit of a turned scan), files attached to PDFs (portfolios, paperclips,
 nesting, unreadable attachments), EML and DOCX, restore round trips (text and DOCX) and
 court copies, check / where / adopt, the run's own check writing its findings into names.txt, the graded check (one case per noise shape, focused and full review), cleared files (what stays cleared, what re-opens, what a check then hides and shows, `clear`, `status`, the list Claude may read), the OCR cache, its fingerprint and the copies' read-back cache, reruns (the model's cache, kept outputs and copies, call counts showing only what changed is done again, the same matter run with and without the caches and compared, a run on one file checking the matter), the review sheet's possible misses in a focused and a full review, ID-card and listed pages blanked whole, exhibits (text-layer PDF, scanned PDF, image), redacted
 copies (a Word file with the name split across runs and in the header, footer, footnote,

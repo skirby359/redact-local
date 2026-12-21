@@ -82,6 +82,8 @@ _PLACEHOLDER = re.compile(r"\[[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*\]")
 # 1: the copies 0.4.0 makes.
 # 2: a page flattened as a scanned page also gets boxes where its own text layer holds a
 #    value (a searchable scan's hidden layer, a split layer), not only where OCR read one.
+#    And a page turned by its /Rotate with a value in a picture gets its copy (boxes turned
+#    back to where the page stores the picture), where it got none.
 COPY_SCHEMA = 2
 
 
@@ -653,6 +655,9 @@ def _pdf_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResul
                 flat[i] = (buf.getvalue(), pymupdf.Rect(page.rect))
                 continue
             rotation = page.rotation
+            # A picture's OCR boxes are on the page as shown (turned by its /Rotate); the
+            # redactions go in the unturned coordinates set_rotation(0) leaves.
+            unturn = page.derotation_matrix
             hits_here = 0
             if rotation:
                 page.set_rotation(0)
@@ -667,14 +672,12 @@ def _pdf_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResul
                 hits = layout_hits(reg.layout, matcher)
                 if not hits:
                     continue
-                if rotation:
-                    raise NotMade("A rotated page has a picture with a value to black out, which isn't supported yet.")
                 clip = pymupdf.Rect(reg.clip)
                 sx, sy = clip.width / max(reg.size[0], 1), clip.height / max(reg.size[1], 1)
                 for boxes, ph in hits:
                     for k, (x0, y0, x1, y1) in enumerate(boxes):
-                        box = pymupdf.Rect(clip.x0 + x0 * sx, clip.y0 + y0 * sy, clip.x0 + x1 * sx,
-                                           clip.y0 + y1 * sy) & clip
+                        box = (pymupdf.Rect(clip.x0 + x0 * sx, clip.y0 + y0 * sy, clip.x0 + x1 * sx,
+                                            clip.y0 + y1 * sy) & clip) * unturn
                         label = None if k else f"[{ph}]"
                         page.add_redact_annot(box, text=label, fill=(0, 0, 0), text_color=(1, 1, 1),
                                               fontsize=_fit(box, label or ""), cross_out=False)

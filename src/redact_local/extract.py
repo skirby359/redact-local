@@ -85,7 +85,9 @@ SNIFF_MAX_BYTES = 64 * 2**20   # an attached file with no usable extension is on
 #    scanned page (split_layer_page).
 # 3: a searchable scan's page, whose text layer the page doesn't show (the scanner's own OCR,
 #    drawn invisible or under the picture), is read by OCR, as a scanned page, without the
-#    layer (hidden_layer_page).
+#    layer (hidden_layer_page). And on a page turned by its /Rotate, a picture is measured and
+#    OCR'd where the page shows it: before, its rectangle (in the page's unturned coordinates)
+#    was cut with the turned page's, and the crop OCR'd was another part of the page.
 # Nothing else changed: an entry made under 1 or 2 is taken over for a file same_as_schema
 # clears (pipeline._extract_cached).
 EXTRACT_SCHEMA = 3
@@ -149,7 +151,7 @@ class OcrRegion:
     kind: str                      # "pdf-page" (scanned page), "pdf-image" (picture on a text page), "image", "picture"
     layout: OcrLayout
     page: int = 0                  # PDF page index, or the frame of an image
-    clip: tuple | None = None      # pdf-image: the picture's rectangle on the page
+    clip: tuple | None = None      # pdf-image: the picture's rectangle on the page as shown (turned by its /Rotate)
     size: tuple[int, int] = (0, 0)  # the OCR'd array's width and height
     scale: float = 1.0             # image and picture: the picture's pixels per OCR'd pixel
     key: bytes = b""               # picture: sha256 of the picture's bytes in the Word file
@@ -617,16 +619,24 @@ def short_word_share(text: str) -> tuple[int, float]:
     return len(words), (sum(len(w) <= 2 for w in words) / len(words) if words else 0.0)
 
 
+def _unrotated_rect(page):
+    """The page's rectangle in the coordinates its text, pictures and drawing log use: those
+    ignore the page's /Rotate, ``page.rect`` doesn't. (``page.get_pixmap(clip=)`` takes the
+    turned ones: a rectangle from here times ``page.rotation_matrix``.)"""
+    return page.rect * page.derotation_matrix
+
+
 def _covered(page) -> bool:
     """One picture covers the whole page."""
-    area = abs(page.rect.width * page.rect.height) or 1.0
+    full = _unrotated_rect(page)
+    area = abs(full.width * full.height) or 1.0
     for img in page.get_images(full=True):
         try:
             rects = page.get_image_rects(img[0])
         except Exception:
             continue
         for rect in rects:
-            rect = rect & page.rect
+            rect = rect & full
             if not rect.is_empty and abs(rect.width * rect.height) / area >= COVER_SHARE:
                 return True
     return False
@@ -659,12 +669,6 @@ def split_layer_page(page, text: str) -> bool:
 # is read as before, layer and picture both, so nothing in it goes unread.
 HIDDEN_SHARE = 0.5          # this share of the layer's characters can't be seen...
 HIDDEN_OCR_LETTERS = 0.7    # ...and OCR of the page reads at least this share of the layer's letters
-
-
-def _unrotated_rect(page):
-    """The page's rectangle in the coordinates its text, pictures and drawing log use: those
-    ignore the page's /Rotate, ``page.rect`` doesn't."""
-    return page.rect * page.derotation_matrix
 
 
 def _picture_to_read(page) -> bool:
@@ -722,10 +726,11 @@ def hidden_layer_page(page, text: str) -> bool:
 
 def same_as_schema(p: Path, schema: int) -> bool:
     """Whether ``p`` yields the same text under EXTRACT_SCHEMA as under the earlier ``schema``
-    (1 or 2): anything but a PDF with a page read differently since then (a hidden text layer,
-    ``hidden_layer_page``, from schema 3; a split one, ``split_layer_page``, from schema 2), or
-    with files attached, which aren't looked into. A cached extraction made under ``schema`` is
-    taken over only for these (pipeline)."""
+    (1 or 2): anything but a PDF with a page read differently since then (from schema 3, a
+    hidden text layer, ``hidden_layer_page``, or a picture to OCR on a page turned by its
+    /Rotate; from schema 2, a split layer, ``split_layer_page``), or with files attached, which
+    aren't looked into. A cached extraction made under ``schema`` is taken over only for these
+    (pipeline)."""
     if p.suffix.lower() != ".pdf":
         return True
     import pymupdf
@@ -740,7 +745,8 @@ def same_as_schema(p: Path, schema: int) -> bool:
                 text = page.get_text("text", flags=flags) or ""
                 if len(text.strip()) < MIN_TEXT_CHARS:
                     continue
-                if hidden_layer_page(page, text) or (schema < 2 and split_layer_page(page, text)):
+                if (hidden_layer_page(page, text) or (page.rotation and _picture_to_read(page))
+                        or (schema < 2 and split_layer_page(page, text))):
                     return False
     except Exception:
         return False
@@ -791,21 +797,25 @@ def _pdf(src: Path | bytes, depth: int = 0, budget: list[int] | None = None) -> 
             if whole is None and len(text.strip()) >= MIN_TEXT_CHARS:
                 ex.text_pages += 1
                 chunk.append(text.strip())
-                page_area = abs(page.rect.width * page.rect.height) or 1.0
+                # A picture's rectangle is in the page's unturned coordinates; the render's
+                # clip, and so the region's, is where the page shows it (turned by its /Rotate).
+                full = _unrotated_rect(page)
+                page_area = abs(full.width * full.height) or 1.0
                 for img in page.get_images(full=True):
                     try:
                         rects = page.get_image_rects(img[0])
                     except Exception:
                         continue
                     for rect in rects:
-                        rect = rect & page.rect
+                        rect = rect & full
                         if rect.is_empty or abs(rect.width * rect.height) / page_area < REGION_MIN_SHARE:
                             continue
-                        rgb = _pixmap_to_rgb(page.get_pixmap(dpi=_ocr_dpi(rect, REGION_DPI), clip=rect, alpha=False))
+                        shown = rect * page.rotation_matrix
+                        rgb = _pixmap_to_rgb(page.get_pixmap(dpi=_ocr_dpi(shown, REGION_DPI), clip=shown, alpha=False))
                         layout = ocr_layout(rgb)
                         found = layout.text
                         if depth == 0:
-                            ex.regions.append(OcrRegion("pdf-image", layout, page=i - 1, clip=tuple(rect),
+                            ex.regions.append(OcrRegion("pdf-image", layout, page=i - 1, clip=tuple(shown),
                                                         size=(rgb.shape[1], rgb.shape[0])))
                         if found.strip():
                             ex.ocr_regions += 1
