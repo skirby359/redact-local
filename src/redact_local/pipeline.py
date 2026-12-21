@@ -761,7 +761,10 @@ def _extract_cached(p: Path, cache_dir: Path, fingerprint: str, used: set[str]):
             with path.open("rb") as fh:
                 ex = pickle.load(fh)
             ex.notes = list(ex.notes)
-            return ex
+            # An email read before its body's pictures were counted: read again, so the count and
+            # its note show. Cheap (emails aren't OCR'd), and the text comes out the same.
+            if not (ex.kind == "email" and "pictures_not_read" not in vars(ex)):
+                return ex
         except Exception:   # damaged or from another Python: read the file again
             log.warning("cached extraction unreadable; reading the file again")
     ex = extract(p)
@@ -1589,6 +1592,10 @@ def _summary(profile, results: list[FileResult], skipped, registry: Registry, bl
             # Pictures inside Word files that couldn't be opened: their text is not in the output.
             "pictures_unread": sum(fr.extracted.images_unread for fr in ok),
             "pictures_unread_files": sum(1 for fr in ok if fr.extracted.images_unread),
+            # Pictures an email's body shows (pasted or inline), which aren't read: their text is
+            # not in the output either.
+            "pictures_not_read": sum(fr.extracted.pictures_not_read for fr in ok),
+            "pictures_not_read_files": sum(1 for fr in ok if fr.extracted.pictures_not_read),
         },
         "pages": {
             "pdf_pages": sum(fr.extracted.pages for fr in ok if fr.extracted.kind == "pdf"),

@@ -303,6 +303,10 @@ def cmd_run(args) -> int:
         print(f"{_plural(f['pictures_unread'], 'picture')} inside {_plural(f['pictures_unread_files'], 'Word file')} "
               "could not be read (an old vector format, or damaged). Any text in them is not in the output; "
               "the review sheet's Files table names the files.")
+    if f.get("pictures_not_read"):
+        print(f"Pictures in email bodies not read (pasted or inline): {f['pictures_not_read']}, in "
+              f"{_plural(f['pictures_not_read_files'], 'file')}. Any text in them is not in the output; the review "
+              "sheet's Files table names the files.")
     cp = s.get("copies") or {}
     if cp.get("enabled"):
         kinds = ", ".join(f"{t} {n}" for t, n in cp["by_type"].items())

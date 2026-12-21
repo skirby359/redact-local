@@ -1179,6 +1179,11 @@ venv, so lift it while updating packages).
   placeholders. They aren't merged automatically. See
   [Check key.csv for look-alike variants](#check-keycsv-for-look-alike-variants).
 - EML attachments are named, not opened: save them into the matter folder to include them.
+  Pictures the body shows (a screenshot pasted into the email, an inline picture, a picture
+  carried in the HTML itself) aren't read either. The run prints how many ("Pictures in email
+  bodies not read") and the review sheet's Files table names the emails: any text in those
+  pictures is not in the output, so check those emails by hand. An email read by an earlier
+  version is read again once to count them; its text comes out the same.
   Files attached to a PDF (a PDF Portfolio's documents, whose only page is usually a cover
   sheet, and paperclip attachments on a page) *are* read if they're a supported type. The
   rest are counted as "not opened"; one that can't be read makes the run partial (exit 4).

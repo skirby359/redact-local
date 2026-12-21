@@ -14,7 +14,8 @@
   lookalike Latin ("npoeKToB" for "проектов"). Lines that look like that are
   re-read with the East Slavic model if scripts/fetch_ocr_models.py installed it,
   and counted as unread Cyrillic (flagged for a manual check) if not.
-- TXT/MD: read as text. EML: headers and body; attachments are named, not opened.
+- TXT/MD: read as text. EML: headers and body; attachments are named, not opened. Pictures
+  the body shows (pasted or inline) aren't read either: they are counted and noted.
 - DOCX: every part that holds text (python-docx, if installed): body, tables, content
   controls, text boxes, every header and footer, footnotes, endnotes and comments, with
   tracked changes accepted (deleted text left out, inserted text read). Pictures placed in
@@ -110,6 +111,7 @@ class Extracted:
     ocr_regions: int = 0
     images_ocr: int = 0
     images_unread: int = 0         # pictures in a DOCX that couldn't be opened: their text isn't in the output
+    pictures_not_read: int = 0     # pictures an email's body shows (pasted, inline): not read, their text isn't in the output
     attachments: int = 0           # files attached to a PDF that were read
     attachments_skipped: int = 0   # not opened: an unsupported type, or an email's attachment
     attachments_failed: int = 0    # attached to a PDF but couldn't be read: the run is partial
@@ -897,6 +899,7 @@ def _pdf_attachment(doc, n: int, names: list[str], xref: int, ex: Extracted, dep
     ex.attachments += 1 + sub.attachments
     ex.attachments_skipped += sub.attachments_skipped
     ex.attachments_failed += sub.attachments_failed
+    ex.pictures_not_read += sub.pictures_not_read
     ex.ocr_regions += sub.ocr_regions
     text = sub.text
     if sub.kind == "image":
@@ -981,6 +984,27 @@ def html_to_text(html: str) -> str:
 # The line _eml writes for each attachment. The pipeline analyzes the name in it the
 # way it analyzes a file name, so "RobertFakename2024.docx" doesn't pass as one token.
 ATTACHMENT_NAME_LINE = re.compile(r"^\[attachment not processed: (.+)\]$", re.M)
+# A picture an HTML body carries in itself rather than in a part of its own.
+_DATA_URL_IMG = re.compile(r"""<img\b[^>]*?\bsrc\s*=\s*["']?\s*data:image/""", re.I)
+
+
+def _body_pictures(part, attached: set[int]) -> int:
+    """Pictures in an email's body, which ``_eml`` doesn't read: picture parts outside its
+    attachments (what the body shows inline, as Outlook writes a pasted screenshot) and pictures
+    an HTML part holds as data: URLs. An attachment, and an email attached to it, are counted as
+    one attachment instead."""
+    if id(part) in attached or part.get_content_type() == "message/rfc822":
+        return 0
+    if part.is_multipart():
+        return sum(_body_pictures(p, attached) for p in part.iter_parts())
+    if part.get_content_maintype() == "image":
+        return 1
+    if part.get_content_type() == "text/html":
+        try:
+            return len(_DATA_URL_IMG.findall(part.get_content()))
+        except Exception:
+            return 0
+    return 0
 
 
 def _eml(src: Path | bytes) -> Extracted:
@@ -998,7 +1022,9 @@ def _eml(src: Path | bytes) -> Extracted:
             content = _decode(body.get_payload(decode=True) or b"")
         text = html_to_text(content) if body.get_content_type() == "text/html" else content
     ex = Extracted(text="", kind="email")
-    for part in msg.iter_attachments():
+    attached = list(msg.iter_attachments())
+    ex.pictures_not_read = _body_pictures(msg, {id(part) for part in attached})
+    for part in attached:
         ex.attachments_skipped += 1
         # Underscores become spaces, as in file names, and the name stays on one line.
         lines_name = " ".join(re.sub(r"_+", " ", part.get_filename() or "").split()) or "(unnamed)"
@@ -1006,6 +1032,9 @@ def _eml(src: Path | bytes) -> Extracted:
     ex.text = "\n".join(lines) + "\n\n" + text.strip()
     if ex.attachments_skipped:
         ex.notes.append(f"{ex.attachments_skipped} attachment(s) not processed. Save them into the matter folder to include them.")
+    if ex.pictures_not_read:
+        ex.notes.append(f"{ex.pictures_not_read} picture(s) in the email's body (pasted or inline) were not read: any "
+                        "text in them is not in the output. Check this file by hand.")
     return ex
 
 

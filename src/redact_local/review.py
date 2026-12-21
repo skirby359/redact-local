@@ -235,6 +235,10 @@ a name field or a signature line. Read every one.</p>
                     bits.append(f"{ex.ocr_regions} picture(s) OCR'd")
                 if ex.images_unread:
                     bits.append(f"{ex.images_unread} picture(s) could not be read")
+            unread = getattr(ex, "pictures_not_read", 0)
+            if unread:
+                where = "in the body" if ex.kind == "email" else "in attached emails' bodies"
+                bits.append(f"{unread} picture(s) {where} not read")
             cp = getattr(f, "copy", None)
             if cp is not None:
                 if cp.status == "written":
