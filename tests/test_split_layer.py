@@ -105,9 +105,9 @@ def pymupdf_open(path):
     return pymupdf.open(path)
 
 
-def test_a_schema_1_cache_entry_is_taken_over_unless_schema_2_reads_the_file_differently(tmp_path, monkeypatch):
+def test_a_schema_1_cache_entry_is_taken_over_unless_the_file_is_read_differently_since(tmp_path, monkeypatch):
     one = hashlib.sha256(f"extract schema 1; {extract.ocr_models_id()}".encode()).hexdigest()[:16]
-    assert pipeline._earlier_fingerprints()[1] == (one, 1)
+    assert (one, 1) in pipeline._earlier_fingerprints()
     cache = tmp_path / "cache"
     cache.mkdir()
     note = tmp_path / "note.txt"

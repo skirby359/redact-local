@@ -691,11 +691,13 @@ def _extractor_fingerprint() -> str:
 # Schema 1 is by definition the text 0.4.0 yields, so a cache entry written under one of
 # these holds exactly what schema 1 would read. Schema 2 reads every file as schema 1 did
 # except a PDF with a split text layer over a full-page picture, and schema 3 every file as
-# schema 2 did except a PDF that spells words out one letter at a time, so an entry written
-# under one of these, or under schema 1 or 2 itself, is taken over (_extract_cached) for any
-# other file instead of the file being read again. Entries written by any other code are not
-# recognized and are read again once. Delete this, and the lines that use it, when
-# EXTRACT_SCHEMA leaves 3.
+# schema 2 did except a PDF that spells words out one letter at a time, and schema 4 every
+# file as schema 3 did except a PDF with a searchable scan's page (a hidden text layer) or a
+# picture on a page turned by its /Rotate. So an entry written under one of these, or under
+# schema 1, 2 or 3 itself, is taken over (_extract_cached) for any file today's schema reads
+# the same way, instead of the file being read again. Entries written by any other code are
+# not recognized and are read again once. Delete this, and the lines that use it, when
+# EXTRACT_SCHEMA leaves 4.
 _FINGERPRINTS_0_4_0 = {
     False: ("a551d9558385a0a8", "d1b86ac900ba0222"),
     True: ("aaaedbc463e48899", "71947d87f6bef659"),
@@ -704,21 +706,22 @@ _FINGERPRINTS_0_4_0 = {
 
 def _earlier_fingerprints() -> tuple[tuple[str, int], ...]:
     """(fingerprint, schema) of earlier code whose cached extractions may still be good (see
-    above): schema 2's and schema 1's under today's OCR models, then 0.4.0's (schema 1, default
+    above): schema 3's, 2's and 1's under today's OCR models, then 0.4.0's (schema 1, default
     models only). ``_extract_cached`` takes one over only for a file
     ``extract.same_as_schema`` clears for that schema."""
     import hashlib
 
     from redact_local import extract as ex
 
-    if ex.EXTRACT_SCHEMA != 3:
+    if ex.EXTRACT_SCHEMA != 4:
         return ()
-    # Schema 1's and 2's fingerprints name the models (ocr_models_id), so they serve any set.
-    two, one = (hashlib.sha256(f"extract schema {n}; {ex.ocr_models_id()}".encode()).hexdigest()[:16] for n in (2, 1))
+    # Schema 1's, 2's and 3's fingerprints name the models (ocr_models_id), so they serve any set.
+    earlier = tuple((hashlib.sha256(f"extract schema {n}; {ex.ocr_models_id()}".encode()).hexdigest()[:16], n)
+                    for n in (3, 2, 1))
     # 0.4.0 read with the default models only: under another set its entries are other text.
     if ex.ocr_models() != ocrmodels.DEFAULT:
-        return ((two, 2), (one, 1))
-    return ((two, 2), (one, 1), *((f, 1) for f in _FINGERPRINTS_0_4_0[ex.cyrillic_model_path() is not None]))
+        return earlier
+    return (*earlier, *((f, 1) for f in _FINGERPRINTS_0_4_0[ex.cyrillic_model_path() is not None]))
 
 
 def _extract_cached(p: Path, cache_dir: Path, fingerprint: str, used: set[str]):

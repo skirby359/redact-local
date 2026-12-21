@@ -179,7 +179,7 @@ def test_a_schema_2_cache_entry_is_taken_over_unless_schema_3_reads_the_file_dif
     from redact_local import pipeline
 
     two = hashlib.sha256(f"extract schema 2; {extract.ocr_models_id()}".encode()).hexdigest()[:16]
-    assert pipeline._earlier_fingerprints()[0] == (two, 2)
+    assert (two, 2) in pipeline._earlier_fingerprints()
     cache = tmp_path / "cache"
     cache.mkdir()
     note = tmp_path / "note.txt"

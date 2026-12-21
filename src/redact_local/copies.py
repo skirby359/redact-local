@@ -17,8 +17,9 @@ than the text output did (a word that is a name in one place and a word in anoth
   accepted. Pictures get black boxes where OCR read a redacted value.
 - PDF: pages with a text layer get true redaction (PyMuPDF redaction annotations, applied:
   the text under the box is removed and picture pixels are blacked out), each box labelled
-  with its placeholder. Scanned pages get black boxes from the OCR and are flattened to an
-  image, so no hidden text survives. Then the document is scrubbed: metadata, XMP,
+  with its placeholder. Scanned pages get black boxes from the OCR (and from their own text
+  layer, if they have one: a searchable scan's) and are flattened to an image, so no hidden
+  text survives. Then the document is scrubbed: metadata, XMP,
   attachments, JavaScript, links, form fields, thumbnails and bookmarks are removed.
 - Images: black boxes from the OCR, saved without metadata.
 
@@ -79,7 +80,11 @@ _PLACEHOLDER = re.compile(r"\[[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*\]")
 # raised. ``check`` still searches every copy's text, kept or not.
 #
 # 1: the copies 0.4.0 makes.
-COPY_SCHEMA = 1
+# 2: a page flattened as a scanned page also gets boxes where its own text layer holds a
+#    value (a searchable scan's hidden layer, a split layer), not only where OCR read one.
+#    And a page turned by its /Rotate with a value in a picture gets its copy (boxes turned
+#    back to where the page stores the picture), where it got none.
+COPY_SCHEMA = 2
 
 
 class NotMade(Exception):
@@ -634,8 +639,15 @@ def _pdf_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResul
                 scale = pix.width / reg.size[0] if reg is not None and reg.size[0] else 1.0
                 _vouch(img, reg.layout if reg is not None else None, trust, scale)
                 hits = layout_hits(reg.layout, matcher) if reg is not None else []
-                if hits:
-                    result.boxes += draw_boxes(img, hits, scale)
+                boxed = draw_boxes(img, hits, scale) if hits else 0
+                # The page's own text layer, where it has one (a scanner's hidden OCR, a split
+                # layer): a value found in it is boxed too, from its character boxes, so a name
+                # the layer read where OCR misread it is still covered, as it was when such a
+                # page was redacted through its layer. The layer itself goes with the flattening.
+                if text.strip():
+                    boxed += draw_boxes(img, _layer_hits(page, matcher, flags, img.size))
+                if boxed:
+                    result.boxes += boxed
                     result.pictures_boxed += 1
                 result.pictures += 1
                 buf = io.BytesIO()
@@ -643,6 +655,9 @@ def _pdf_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResul
                 flat[i] = (buf.getvalue(), pymupdf.Rect(page.rect))
                 continue
             rotation = page.rotation
+            # A picture's OCR boxes are on the page as shown (turned by its /Rotate); the
+            # redactions go in the unturned coordinates set_rotation(0) leaves.
+            unturn = page.derotation_matrix
             hits_here = 0
             if rotation:
                 page.set_rotation(0)
@@ -657,14 +672,12 @@ def _pdf_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResul
                 hits = layout_hits(reg.layout, matcher)
                 if not hits:
                     continue
-                if rotation:
-                    raise NotMade("A rotated page has a picture with a value to black out, which isn't supported yet.")
                 clip = pymupdf.Rect(reg.clip)
                 sx, sy = clip.width / max(reg.size[0], 1), clip.height / max(reg.size[1], 1)
                 for boxes, ph in hits:
                     for k, (x0, y0, x1, y1) in enumerate(boxes):
-                        box = pymupdf.Rect(clip.x0 + x0 * sx, clip.y0 + y0 * sy, clip.x0 + x1 * sx,
-                                           clip.y0 + y1 * sy) & clip
+                        box = (pymupdf.Rect(clip.x0 + x0 * sx, clip.y0 + y0 * sy, clip.x0 + x1 * sx,
+                                            clip.y0 + y1 * sy) & clip) * unturn
                         label = None if k else f"[{ph}]"
                         page.add_redact_annot(box, text=label, fill=(0, 0, 0), text_color=(1, 1, 1),
                                               fontsize=_fit(box, label or ""), cross_out=False)
@@ -705,6 +718,30 @@ def _page_chars(page, flags) -> tuple[str, list]:
 
     chars, _changed = layer_chars(page, flags)
     return "".join(ch.c for ch in chars), [None if ch.bbox is None else (ch.line, ch.bbox) for ch in chars]
+
+
+def _layer_hits(page, matcher: Matcher, flags, size: tuple[int, int]) -> list:
+    """Each value in a page's text layer, as boxes on a picture of the page ``size`` pixels
+    big (as ``layout_hits`` gives them): a box per line it is on, turned with the page's
+    /Rotate (character boxes ignore it, the picture doesn't) and padded like an OCR box."""
+    import pymupdf
+
+    page_text, rects = _page_chars(page, flags)
+    found = matcher.find_raw(page_text)
+    if not found:
+        return []
+    to_px = page.rotation_matrix * pymupdf.Matrix(size[0] / max(page.rect.width, 1e-6),
+                                                  size[1] / max(page.rect.height, 1e-6))
+    out = []
+    for a, b, ph in found:
+        boxes = []
+        for r in _line_boxes(rects[a:b]):
+            r = r * to_px
+            h = r.height
+            boxes.append((r.x0 - 0.25 * h, r.y0 - 0.15 * h, r.x1 + 0.25 * h, r.y1 + 0.15 * h))
+        if boxes:
+            out.append((boxes, ph))
+    return out
 
 
 def _line_boxes(rects) -> list:

@@ -575,8 +575,10 @@ folder Claude reads holds text only; `publish` is the only way they leave the ma
 - **PDF**: pages with a text layer get true redaction: the text under each box is removed,
   not covered, and picture pixels under it are blacked out. Each box is labelled with its
   placeholder. Scanned pages get black boxes from the OCR and are then **flattened to a
-  picture**, so no hidden text survives. So do pages read as scanned pages because their text
-  layer is split into scraps (see below). Attachments, comments, form fields, links,
+  picture**, so no hidden text survives. So do pages read as scanned pages because they are
+  a searchable scan's or their text layer is split into scraps (see below); such a page is
+  also boxed wherever its own text layer holds a redacted value, so a name the scanner read
+  where RapidOCR misread it is still covered. Attachments, comments, form fields, links,
   bookmarks, thumbnails and JavaScript are removed.
 - **Images**: black boxes from the OCR, saved without EXIF or other metadata.
 
@@ -603,7 +605,8 @@ an image file are only as good as the OCR, so its copy is also withheld when:
 
 Both settings are in `[defaults]` in `config/profiles.toml` and can be set per profile.
 The console prints how many copies were withheld for each reason. Pictures inside Word
-files and inside PDF pages that have a text layer aren't tested this way (see below).
+files and inside PDF pages read by their text layer aren't tested this way (see below). A
+searchable scan's page is read as a scanned page, so it is tested.
 
 **Look at the pictures.** A copy shows each picture as a picture. Anything in it that OCR
 didn't read as text (handwriting, a signature, a photo, a logo, a picture too small to OCR)
@@ -949,10 +952,13 @@ out differently. Schema 1 is the text 0.4.0 yields, so cache entries written by 
 taken over as they are instead of being read again (under the default `ocr_models` only:
 0.4.0 read with those). Schema 2 reads a PDF page whose text
 layer is split into scraps over a full-page picture by OCR (below). Schema 3 reads words a PDF
-text page spells out one letter at a time (letters in a form's boxes) as words (below). Every
-other file reads as under schema 1, so an entry made under schema 1 or 2 is taken over for it
-and only the PDFs a later schema reads differently are read again. Telling which those are
-opens each PDF and reads its text layer, without OCR.
+text page spells out one letter at a time (letters in a form's boxes) as words (below). Schema 4
+reads a searchable scan's page by OCR (a hidden text layer, below), and OCRs a picture on a
+page turned by its `/Rotate` (a scan saved sideways and shown upright) where the page shows it;
+before, the crop OCR'd could be another part of the page, so a name in that picture went
+unread. Every other file reads as under schema 1, so an entry made under schema 1, 2 or 3 is
+taken over for it and only the PDFs a later schema reads differently are read again. Telling
+which those are opens each PDF and reads its text layer, without OCR.
 
 The files: `_redact\manifest.json` gains a `sources` map (per source file: SHA-256 of the
 original and of its text, the redacted intervals as text offsets, the intervals that show
@@ -1204,6 +1210,20 @@ venv, so lift it while updating packages).
   text at all, see above). Ordinary text with three one-letter words in a row ("A B C") is
   closed up too ("ABC"). Form boxes usually hold capitals, and the model misses many names in
   ALL CAPS (above): put the people in names.txt.
+- A **searchable scan** (a scanner's or Acrobat's "searchable PDF") carries the scanner's own
+  OCR as a text layer the page doesn't show: drawn invisible, or under the picture. Its words
+  used to come out twice, from that layer and from OCR of the picture, and every
+  near-duplicate misread became another name in `names.txt`. A page whose layer is mostly
+  hidden (half its characters or more) and that has a picture OCR would read is now read like
+  any scanned page: OCR of the whole page at 300 DPI, marked `[OCR]` so the OCR rules apply,
+  without the layer, and flattened to a picture in the redacted copy. If that OCR reads less
+  than 70% of the layer's letters (a faint or blank picture, or text the page hides), the
+  page is read as before, layer and picture both. The scanner's reading is not compared with
+  RapidOCR's for quality: where the scanner read a name better, only the copy's boxes use it.
+  Its copy must pass the same checks as any scanned page's (low confidence, unread ink), so a
+  searchable scan with a stamp, a signature or a faint line now gets its copy withheld, where
+  the copy used to be redacted through the layer and kept untested. `exhibit` OCRs such pages
+  as well as boxing their layer.
 - DOCX: everything that holds text is read (see [What gets detected](#what-gets-detected)),
   but not embedded objects (an embedded spreadsheet, a chart's data). Pictures placed in the file
   (a screenshot pasted under a caption) are OCR'd where they sit and marked
@@ -1226,7 +1246,8 @@ venv, so lift it while updating packages).
   read-back withholds a copy where one missed); a value split across two Word paragraphs isn't found in the copy (the read-back
   withholds it); in a PDF copy's text layer the placeholders come after the page's other
   text, so read the `.txt` for the text in order; PDF comments and form fields aren't in the
-  copy (nor in the text); a rotated PDF page with a picture to black out gets no copy.
+  copy (nor in the text). On a PDF page turned by its `/Rotate`, a box's placeholder label is
+  written along the page as stored, so it can show sideways.
 - English, plus the Cyrillic rules above. Cyrillic detection is rule-based: a name at the
   start of a sentence with no surname or patronymic ending and not on the first-name list
   ("Петров ответил") can be left in, and so can names in ALL CAPS. Put the person in
@@ -1250,7 +1271,9 @@ Cyrillic OCR and Cyrillic names (the OCR tests skip when the model isn't install
 OCR model sets (the setting, the cache fingerprint per set, a set that isn't installed or
 whose file differs, and reading, redacting and blacking out with PP-OCRv6 when it is installed),
 PDF text layer and scanned-page fallback, words spelled out one letter at a time (form boxes,
-wide gaps), files attached to PDFs (portfolios, paperclips, nesting, unreadable attachments),
+wide gaps), searchable scans and split text layers read once, pages turned by `/Rotate` (a
+picture OCR'd, a split layer found, a picture's name blacked out in the copy, an exhibit of a
+turned scan), files attached to PDFs (portfolios, paperclips, nesting, unreadable attachments),
 EML and DOCX, restore round trips (text and DOCX) and
 court copies, check / where / adopt, the run's own check writing its findings into names.txt, the graded check (one case per noise shape, focused and full review), cleared files (what stays cleared, what re-opens, what a check then hides and shows, `clear`, `status`, the list Claude may read), the OCR cache, its fingerprint and the copies' read-back cache, reruns (the model's cache, kept outputs and copies, call counts showing only what changed is done again, the same matter run with and without the caches and compared, a run on one file checking the matter), the review sheet's possible misses in a focused and a full review, ID-card and listed pages blanked whole, exhibits (text-layer PDF, scanned PDF, image), redacted
 copies (a Word file with the name split across runs and in the header, footer, footnote,
