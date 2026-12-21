@@ -810,7 +810,7 @@ def run(
     same thing twice. ``full_review``: grade possible misses and lay out the review sheet as
     a full review does, whatever the profile's ``review`` says (it can only widen). ``blocks``:
     the names.txt blocks this ``run`` command has written, when it makes several passes, so
-    every pass lists its finds in one NEW block."""
+    every pass lists its finds in one block (NEW, or "More found" with ``suggest_names``)."""
     matter, scope = matter_paths(path)
     private = matter / PRIVATE
     private.mkdir(exist_ok=True)
@@ -994,7 +994,8 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
             log.exception("could not list found values in names.txt")
     elif suggest:
         try:
-            suggested = names.append_suggestions(names_path, _suggest_people(results, engine.english | engine.common), profile.name)
+            suggested = names.append_suggestions(names_path, _suggest_people(results, engine.english | engine.common),
+                                                 profile.name, blocks=blocks)
         except (OSError, UnicodeDecodeError):
             suggest_failed = True
             log.exception("could not add suggestions to names.txt")

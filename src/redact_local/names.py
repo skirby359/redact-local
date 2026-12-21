@@ -631,9 +631,10 @@ def noted_placeholders(path: Path) -> set[str]:
 #
 # ``run`` makes up to four passes and three rounds of check fixes. Each pass that listed a
 # value and each round that fixed one used to start a block under its own heading, so one
-# run could leave three NEW and three FOUND BY CHECK headings for the same day, with the
-# run's new lines scattered between them. A ``RunBlocks`` lasts one run: the first write of
-# each kind starts a block as before, and the run's later writes of that kind go inside it.
+# run could leave three NEW (or, with --suggest-names, "More found") and three FOUND BY
+# CHECK headings for the same day, with the run's new lines scattered between them. A
+# ``RunBlocks`` lasts one run: the first write of each kind starts a block as before, and
+# the run's later writes of that kind go inside it.
 # Lines are only ever inserted into a block this run wrote: no line already in names.txt
 # changes, though lines below an insertion get new numbers (``RunBlocks.moved``).
 
@@ -660,8 +661,8 @@ class _Block:
 
 
 class RunBlocks:
-    """The blocks one ``run`` has written to names.txt, by kind: "new" (``append_found``) and
-    "check" (``autofix.apply``)."""
+    """The blocks one ``run`` has written to names.txt, by kind: "new" (``append_found``),
+    "suggest" (``append_suggestions``, ``--suggest-names``) and "check" (``autofix.apply``)."""
 
     def __init__(self) -> None:
         self._blocks: dict[str, _Block] = {}
@@ -812,10 +813,12 @@ def append_found(path: Path, found: list[Suggestion], profile_name: str, identif
     return [s.placeholder for s in new]
 
 
-def append_suggestions(path: Path, suggestions: list[Suggestion], profile_name: str) -> int:
+def append_suggestions(path: Path, suggestions: list[Suggestion], profile_name: str,
+                       blocks: RunBlocks | None = None) -> int:
     """Add suggestions not already on any line of names.txt, commented out. Returns how many.
+    ``blocks``: a later pass of the same run adds to the block its first pass wrote.
 
-    Appends only: the user's own lines are never rewritten.
+    Adds lines only: the user's own lines are never rewritten.
     """
     known = known_aliases(path)
     new, seen = [], set()
@@ -836,10 +839,8 @@ def append_suggestions(path: Path, suggestions: list[Suggestion], profile_name: 
             f"# People the scan found on {today} ({profile_name} profile). None of these",
             *_SUGGEST_HELP,
         ]
-    block += [_suggestion_line(s) for s in new]
-    lead = "" if not existing else ("\n" if existing.endswith("\n") else "\n\n")
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(lead + "\n".join(block) + "\n")
+    lines = [_suggestion_line(s) for s in new]
+    write_block(path, blocks, "suggest", [*block, *lines], lambda old: {len(old): lines})
     return len(new)
 
 

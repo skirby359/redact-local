@@ -326,7 +326,8 @@ commented out; to stop it being redacted, add it to the keep list.
 
 Once you've edited `names.txt`, runs leave it alone. `run --suggest-names` adds people
 found since (a new document, say) who aren't on any line yet, commented out, below
-your own lines, which it never changes. The CLI prints only how many it added.
+your own lines, which it never changes: one `# More found on <date>` heading per run, however
+many passes it makes. The CLI prints only how many it added.
 
 **Not a person?** The model sometimes calls a part name (`Dexron VI`) or a line of work
 notes (`Trans 6 hrs`) a person. Mark the suggestion `Dexron VI => KEEP`: the next run

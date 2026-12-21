@@ -6,6 +6,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
 from conftest import CONFIG, OTHER, PHONE, SSN, assert_no_secrets, outputs, run
 
 from redact_local import autofix, names
@@ -140,6 +141,56 @@ def test_a_spelling_added_to_a_line_or_a_line_uncommented_keeps_the_block_found(
     assert any("509.555.0177" in ln and "[PHONE-2]" in ln for ln in after)
 
 
+# ── People suggested with --suggest-names (append_suggestions) ─────────────
+
+SUGGESTED = [
+    [_s("Robert Fakename", "PERSON-2")],
+    [_s("Zelda Mockingham", "PERSON-3"), _s("Ottoline Quibbleworth", "PERSON-4")],
+    [_s("Barnaby Fakesworth", "PERSON-5")],
+]
+
+
+def _suggested_once(tmp_path, name: str) -> Path:
+    """A names.txt an earlier run filled with suggestions, then edited by the user."""
+    p = tmp_path / name
+    names.write_template(p)
+    names.append_suggestions(p, [_s("Quentin Fakerton", "PERSON-1")], "strict")
+    body = p.read_text(encoding="utf-8").replace("# Quentin Fakerton =>", "Quentin Fakerton => CLIENT")
+    p.write_text(body + "Marisol Testwell => STAFF   # typed by the user\n", encoding="utf-8")
+    return p
+
+
+def test_every_pass_with_suggest_names_adds_to_one_more_found_block(tmp_path):
+    p = _suggested_once(tmp_path, "names.txt")
+    before = p.read_text(encoding="utf-8")
+    blocks = names.RunBlocks()
+    for found in SUGGESTED:
+        assert names.append_suggestions(p, found, "strict", blocks=blocks) == len(found)
+    body = p.read_text(encoding="utf-8")
+    assert _headings(body, "# More found on ") == 1 and body.startswith(before)
+    one = _suggested_once(tmp_path, "single.txt")
+    names.append_suggestions(one, [s for found in SUGGESTED for s in found], "strict")
+    assert body == one.read_text(encoding="utf-8")          # as one pass finding them all would write it
+    # Another run, or a call without blocks: a heading each, as before.
+    names.append_suggestions(p, [_s("Wilhelmina Testcase", "PERSON-6")], "strict", blocks=names.RunBlocks())
+    names.append_suggestions(p, [_s("Percival Mockley", "PERSON-7")], "strict")
+    assert _headings(p.read_text(encoding="utf-8"), "# More found on ") == 3
+
+
+def test_a_first_run_with_suggest_names_keeps_every_pass_in_its_first_listing(tmp_path):
+    p = tmp_path / "names.txt"
+    names.write_template(p)
+    blocks = names.RunBlocks()
+    for found in SUGGESTED:
+        names.append_suggestions(p, found, "strict", blocks=blocks)
+    body = p.read_text(encoding="utf-8")
+    assert body.count(names.SUGGEST_HEADER) == 1 and _headings(body, "# More found on ") == 0
+    single = tmp_path / "single.txt"
+    names.write_template(single)
+    names.append_suggestions(single, [s for found in SUGGESTED for s in found], "strict")
+    assert body == single.read_text(encoding="utf-8")
+
+
 # ── Through the pipeline ───────────────────────────────────────────────────
 
 
@@ -175,10 +226,36 @@ def test_one_block_changes_nothing_that_is_redacted_or_pending(tmp_path):
     assert "Zelda Mockingham =>" in one_txt and "Mockingham" not in "\n".join(one[0].values())
 
 
+def _suggest_passes(m, blocks):
+    """Two passes over a growing matter with --suggest-names on a profile that isn't opt-in."""
+    names_txt = m / "_redact" / "names.txt"
+    (m / "letter.txt").write_text(TEXT, encoding="utf-8")
+    first = run(m, "strict", suggest_names=True, blocks=blocks)
+    (m / "second.txt").write_text(SECOND, encoding="utf-8")
+    second = run(m, "strict", suggest_names=True, blocks=blocks)
+    text = names_txt.read_text(encoding="utf-8")
+    suggested = sorted(ln for ln in text.splitlines() if names.note_placeholder(ln))
+    nf = names.parse(names_txt)
+    return (outputs(m), first.names_suggested, second.names_suggested, suggested,
+            [e.canonical for e in nf.entries]), text
+
+
+def test_one_suggestion_block_changes_nothing_that_is_redacted(tmp_path):
+    (tmp_path / "apart" / "Matter 064").mkdir(parents=True)
+    (tmp_path / "one" / "Matter 064").mkdir(parents=True)
+    apart, apart_txt = _suggest_passes(tmp_path / "apart" / "Matter 064", None)
+    one, one_txt = _suggest_passes(tmp_path / "one" / "Matter 064", names.RunBlocks())
+    assert one == apart and one[2] >= 1
+    assert _headings(apart_txt, "# More found on ") == 1
+    assert _headings(one_txt, "# More found on ") == 0     # the second pass's people in the first listing
+    assert "# Zelda Mockingham =>" in one_txt and "Mockingham" not in "\n".join(one[0].values())
+
+
 # ── A whole run, with check fixes ──────────────────────────────────────────
 
 
-def test_a_run_with_several_rounds_leaves_one_block_of_each_and_true_line_numbers(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("extra", [[], ["--profile", "strict", "--suggest-names"]], ids=["opt-in", "suggest-names"])
+def test_a_run_with_several_rounds_leaves_one_block_of_each_and_true_line_numbers(tmp_path, monkeypatch, capsys, extra):
     from redact_local import check, cli
 
     m = tmp_path / "Matter 062"
@@ -199,7 +276,7 @@ def test_a_run_with_several_rounds_leaves_one_block_of_each_and_true_line_number
         return res
 
     monkeypatch.setattr(check, "run_check", scripted)
-    cli.main(["run", str(m), "--config", str(CONFIG)])
+    cli.main(["run", str(m), "--config", str(CONFIG), *extra])
     out = capsys.readouterr().out
     assert_no_secrets(out)
     assert "1988-03-14" not in out and "1977-01-01" not in out
@@ -209,7 +286,8 @@ def test_a_run_with_several_rounds_leaves_one_block_of_each_and_true_line_number
     lines = names_txt.read_text(encoding="utf-8").splitlines()
     body = "\n".join(lines)
     assert _headings(body, "# FOUND BY CHECK on ") == 1
-    assert _headings(body, "# NEW on ") == 0              # the second pass's find went into the first listing
+    # The second pass's find went into the first listing.
+    assert _headings(body, "# NEW on ") == 0 and _headings(body, "# More found on ") == 0
     zelda = next(i for i, ln in enumerate(lines) if "Zelda Mockingham" in ln)
     assert zelda < next(i for i, ln in enumerate(lines) if ln.startswith("# FOUND BY CHECK on "))
 
@@ -223,10 +301,11 @@ def test_a_run_with_several_rounds_leaves_one_block_of_each_and_true_line_number
     assert added <= set(numbers)
     assert all(not lines[n - 1].startswith("#") and lines[n - 1].strip() for n in numbers)
 
-    # The run's own writes: the user hasn't saved, and the new person is pending (redacted).
-    state = names.load_state(names_txt)
-    assert not names.user_saved(names_txt, state)
+    # The new person is redacted. Opt-in: the run's own writes don't count as the user's save,
+    # so the new person is still pending.
     assert "Mockingham" not in "\n".join(outputs(m).values())
+    if not extra:
+        assert not names.user_saved(names_txt, names.load_state(names_txt))
 
 
 def test_autofix_without_a_run_writes_its_block_as_before(tmp_path):
