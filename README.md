@@ -1137,7 +1137,10 @@ withheld. Names and everything else stay, as in the filed original.
 - **What it looks for**: values in those categories that the matter's key already holds,
   plus SSN, card (Luhn-checked), IBAN (checksum) and Washington driver's licence patterns.
 - **Where**: on a PDF page with a text layer, from the exact character positions; on a
-  scanned page or an image, from OCR lines (the value's share of the line, padded).
+  scanned page or an image, from OCR lines (the value's share of the line, padded). A
+  scanned page turned by its `/Rotate` (a scan saved sideways and shown upright) is OCR'd as
+  it shows, upright; read sideways, OCR could miss a whole line, and a value it never read
+  was neither masked nor reported.
 - **How**: real redaction. Text under a box is removed and image pixels are blacked out.
   Image copies are saved without the original's metadata (EXIF).
 - **Read back**: the copy is read again (text layer and OCR); anything hidden that can
@@ -1304,7 +1307,7 @@ whose file differs, and reading, redacting and blacking out with PP-OCRv6 when i
 PDF text layer and scanned-page fallback, words spelled out one letter at a time (form boxes,
 wide gaps), searchable scans and split text layers read once, pages turned by `/Rotate` (a
 picture OCR'd, a split layer found, a picture's name blacked out in the copy, an exhibit of a
-turned scan), files attached to PDFs (portfolios, paperclips, nesting, unreadable attachments),
+turned scan, read as shown), files attached to PDFs (portfolios, paperclips, nesting, unreadable attachments),
 EML and DOCX, restore round trips (text and DOCX) and
 court copies, check / where / adopt, the run's own check writing its findings into names.txt, the graded check (one case per noise shape, focused and full review), cleared files (what stays cleared, what re-opens, what a check then hides and shows, `clear`, `status`, the list Claude may read), the OCR cache, its fingerprint and the copies' read-back cache, reruns (the model's cache, kept outputs and copies, call counts showing only what changed is done again, the same matter run with and without the caches and compared, a run on one file checking the matter), the review sheet's possible misses in a focused and a full review, ID-card and listed pages blanked whole, exhibits (text-layer PDF, scanned PDF, image), redacted
 copies (a Word file with the name split across runs and in the header, footer, footnote,

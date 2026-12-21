@@ -119,11 +119,10 @@ def test_a_turned_page_gets_a_copy_with_the_name_in_its_picture_blacked_out(tmp_
     assert "truck title" in seen and "dealer" in seen                    # the rest of the page is still there
 
 
-@pytest.mark.parametrize("rotate", [90, 270])
-def test_an_exhibit_of_a_turned_scan_masks_what_it_shows(matter, tmp_path, rotate):
+def turned_scan(src, tmp_path, rotate):
+    """A scanned letter with an SSN line (the picture alone, no text layer), saved sideways and
+    turned upright by its /Rotate."""
     import pymupdf
-
-    from redact_local import exhibit
 
     lines = [*LINES[:3], f"Social Security number {SSN} on file."]
     upright = searchable_pdf(tmp_path / "upright.pdf", tmp_path, lines=lines)
@@ -133,13 +132,41 @@ def test_an_exhibit_of_a_turned_scan_masks_what_it_shows(matter, tmp_path, rotat
             bare[0].rect, pixmap=doc[0].get_pixmap(dpi=300, alpha=False))
     turned = turn(bare, rotate)
     bare.close()
-    src = matter / "form.pdf"
     turned.save(str(src))
     turned.close()
-    res = exhibit.make_exhibit(src)
+    return src
+
+
+@pytest.mark.parametrize("rotate", [90, 270])
+def test_an_exhibit_of_a_turned_scan_masks_what_it_shows(matter, tmp_path, rotate):
+    from redact_local import exhibit
+
+    res = exhibit.make_exhibit(turned_scan(matter / "form.pdf", tmp_path, rotate))
     assert res.ocr_pages == 1 and res.still_readable == 0
     seen = shown_text(res.output).replace(" ", "")
     assert SSN[:3] not in seen and "dealer" in seen
+
+
+@pytest.mark.parametrize("rotate", [90, 270])
+def test_an_exhibit_ocrs_a_turned_scan_as_the_page_shows_it(matter, tmp_path, rotate, monkeypatch):
+    # Sideways, OCR can miss a whole line: in Liberation Sans, on Linux, at 90 degrees it missed
+    # the SSN line, and nothing was masked or counted. Whether it does depends on the font, so
+    # this checks what OCR is given: every picture the exhibit reads (the page, then the copy
+    # read back) has the page's shape as shown, not as stored (turned a quarter, the other way).
+    import pymupdf
+
+    from redact_local import exhibit
+
+    src = turned_scan(matter / "form.pdf", tmp_path, rotate)
+    with pymupdf.open(src) as doc:
+        assert doc[0].rotation == rotate
+        wide = doc[0].rect.width > doc[0].rect.height      # as shown
+    shapes = []
+    real = exhibit._ocr_lines
+    monkeypatch.setattr(exhibit, "_ocr_lines", lambda rgb: shapes.append(rgb.shape[:2]) or real(rgb))
+    res = exhibit.make_exhibit(src)
+    assert res.masked >= 1 and len(shapes) == 2
+    assert all((width > height) == wide for height, width in shapes)
 
 
 def test_cache_entries_for_a_turned_page_with_a_picture_are_read_again(tmp_path):
