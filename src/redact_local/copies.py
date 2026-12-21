@@ -623,15 +623,19 @@ def _pdf_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResul
         flat: dict[int, tuple[bytes, object]] = {}
         for i, page in enumerate(doc):
             text = page.get_text("text", flags=flags) or ""
-            if len(text.strip()) < MIN_TEXT_CHARS:
-                # A scanned page: box what OCR read, then keep only the picture.
+            if len(text.strip()) < MIN_TEXT_CHARS or i in scanned:
+                # A scanned page, or one extraction read as one (a split text layer over a
+                # full-page picture): box what OCR read, then keep only the picture.
                 pix = page.get_pixmap(dpi=_ocr_dpi(page.rect, PAGE_DPI), alpha=False)
                 img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
                 reg = scanned.get(i)
-                _vouch(img, reg.layout if reg is not None else None, trust)
+                # Picture pixels per OCR'd pixel: 1 for a scan, more for a page OCR'd at a
+                # lower DPI (a split text layer, extract.split_layer_page).
+                scale = pix.width / reg.size[0] if reg is not None and reg.size[0] else 1.0
+                _vouch(img, reg.layout if reg is not None else None, trust, scale)
                 hits = layout_hits(reg.layout, matcher) if reg is not None else []
                 if hits:
-                    result.boxes += draw_boxes(img, hits)
+                    result.boxes += draw_boxes(img, hits, scale)
                     result.pictures_boxed += 1
                 result.pictures += 1
                 buf = io.BytesIO()

@@ -689,9 +689,11 @@ def _extractor_fingerprint() -> str:
 # docxml.py, the Cyrillic model's file name), by whether the Cyrillic model is installed:
 # first with the three files checked out with CRLF line endings (git on Windows), then LF.
 # Schema 1 is by definition the text 0.4.0 yields, so a cache entry written under one of
-# these holds exactly what schema 1 would read, and is taken over (_extract_cached) instead
-# of reading the file again. Entries written by any other code are not recognized and are
-# read again once. Delete this, and the lines that use it, when EXTRACT_SCHEMA leaves 1.
+# these holds exactly what schema 1 would read. Schema 2 reads every file as schema 1 did
+# except a PDF with a split text layer over a full-page picture, so an entry written under one
+# of these, or under schema 1 itself, is taken over (_extract_cached) for any other file
+# instead of the file being read again. Entries written by any other code are not recognized
+# and are read again once. Delete this, and the lines that use it, when EXTRACT_SCHEMA leaves 2.
 _FINGERPRINTS_0_4_0 = {
     False: ("a551d9558385a0a8", "d1b86ac900ba0222"),
     True: ("aaaedbc463e48899", "71947d87f6bef659"),
@@ -699,12 +701,17 @@ _FINGERPRINTS_0_4_0 = {
 
 
 def _earlier_fingerprints() -> tuple[str, ...]:
-    """Fingerprints of earlier code whose cached extractions are still good (see above)."""
+    """Fingerprints of earlier code whose cached extractions may still be good (see above):
+    schema 1's under today's OCR models, then 0.4.0's. ``_extract_cached`` takes one over only
+    for a file ``extract.same_as_schema_1`` clears."""
+    import hashlib
+
     from redact_local import extract as ex
 
-    if ex.EXTRACT_SCHEMA != 1:
+    if ex.EXTRACT_SCHEMA != 2:
         return ()
-    return _FINGERPRINTS_0_4_0[ex.cyrillic_model_path() is not None]
+    one = hashlib.sha256(f"extract schema 1; {ex.ocr_models_id()}".encode()).hexdigest()[:16]
+    return (one, *_FINGERPRINTS_0_4_0[ex.cyrillic_model_path() is not None])
 
 
 def _extract_cached(p: Path, cache_dir: Path, fingerprint: str, used: set[str]):
@@ -726,15 +733,19 @@ def _extract_cached(p: Path, cache_dir: Path, fingerprint: str, used: set[str]):
     used.add(key)
     path = cache_dir / f"{key}.pkl"
     if not path.is_file() and fingerprint == _extractor_fingerprint():
-        # Written by 0.4.0 under its own fingerprint: the same text, so the entry is renamed
-        # to today's key rather than the file being read (and OCR'd) again.
+        # Written under schema 1 (by 0.4.0 or later): the same text unless the file is a PDF
+        # schema 2 reads differently, so the entry is renamed to today's key rather than the
+        # file being read (and OCR'd) again.
+        from redact_local.extract import same_as_schema_1
+
         for old in _earlier_fingerprints():
             earlier = cache_dir / f"{hashlib.sha256(old.encode() + data).hexdigest()}.pkl"
             if earlier.is_file():
-                try:
-                    earlier.replace(path)
-                except OSError:
-                    log.warning("could not take over an earlier cached extraction; reading the file again")
+                if same_as_schema_1(p):
+                    try:
+                        earlier.replace(path)
+                    except OSError:
+                        log.warning("could not take over an earlier cached extraction; reading the file again")
                 break
     del data
     if path.is_file():
