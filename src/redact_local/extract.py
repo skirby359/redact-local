@@ -1,6 +1,7 @@
 """Turn a source file into plain text, on this machine.
 
-- PDF: PyMuPDF text layer. A page with (almost) no text is rendered and OCR'd.
+- PDF: PyMuPDF text layer. A page with (almost) no text is rendered and OCR'd, and so is a
+  page whose text layer is split into scraps over a full-page picture (split_layer_page).
   Large images on a text page are OCR'd too, so text inside an embedded
   screenshot isn't lost. Files attached to the PDF are read as well: a PDF
   Portfolio is just a cover page plus these, and a page can carry a paperclip
@@ -75,7 +76,10 @@ SNIFF_MAX_BYTES = 64 * 2**20   # an attached file with no usable extension is on
 # differently". Leave it alone for a change that yields the same text.
 #
 # 1: the text 0.4.0 yields.
-EXTRACT_SCHEMA = 1
+# 2: a page with a text layer split into scraps over a full-page picture is read by OCR, as a
+#    scanned page (split_layer_page). Nothing else changed: an entry made under 1 is taken over
+#    for a file same_as_schema_1 clears (pipeline._extract_cached).
+EXTRACT_SCHEMA = 2
 
 log =logging.getLogger("redact_local.extract")  # the pipeline sends this to the private run.log
 
@@ -447,6 +451,81 @@ def _image(src: Path | bytes) -> Extracted:
     return ex
 
 
+# A PDF text layer can be split into scraps the page doesn't show: words broken by real space
+# characters that take no room ("Qu entin Fa ker ton", printed as "Quentin Fakerton"), as some
+# web-page and designer exports write it. Names in it can't be matched, and when a picture fills
+# the page under it, the picture's OCR reads the same text a second time. In English about a
+# quarter of the words have one or two letters; a split layer has far more.
+SPLIT_SHORT_SHARE = 0.35   # this share of the layer's words one or two letters long or more...
+SPLIT_MIN_WORDS = 40       # ...out of at least this many words...
+SPLIT_MARGIN = 0.10        # ...while OCR of the page has this much less (it reads the page normally)
+SPLIT_OCR_LETTERS = 0.7    # ...and reads at least this share of the layer's letters
+COVER_SHARE = 0.98         # one picture covers this much of the page: a background or a scan
+_LETTERS = re.compile(r"[^\W\d_]+")
+
+
+def short_word_share(text: str) -> tuple[int, float]:
+    """(words, share of them one or two letters long)."""
+    words = _LETTERS.findall(text)
+    return len(words), (sum(len(w) <= 2 for w in words) / len(words) if words else 0.0)
+
+
+def _covered(page) -> bool:
+    """One picture covers the whole page."""
+    area = abs(page.rect.width * page.rect.height) or 1.0
+    for img in page.get_images(full=True):
+        try:
+            rects = page.get_image_rects(img[0])
+        except Exception:
+            continue
+        for rect in rects:
+            rect = rect & page.rect
+            if not rect.is_empty and abs(rect.width * rect.height) / area >= COVER_SHARE:
+                return True
+    return False
+
+
+def _letters(text: str) -> int:
+    return sum(len(w) for w in _LETTERS.findall(text))
+
+
+def _reads_better(layer: str, ocr: str) -> bool:
+    """OCR of the whole page reads it normally where the layer is split: far fewer one- and
+    two-letter words, and most of the layer's letters (so the layer isn't text the page hides)."""
+    return (short_word_share(ocr)[1] <= short_word_share(layer)[1] - SPLIT_MARGIN
+            and _letters(ocr) >= SPLIT_OCR_LETTERS * _letters(layer))
+
+
+def split_layer_page(page, text: str) -> bool:
+    """True for a text page whose layer looks split into scraps and that one picture covers:
+    it is OCR'd whole (``_pdf``, ``exhibit``). ``text``: the page's text layer."""
+    words, share = short_word_share(text)
+    return words >= SPLIT_MIN_WORDS and share >= SPLIT_SHORT_SHARE and _covered(page)
+
+
+def same_as_schema_1(p: Path) -> bool:
+    """Whether ``p`` yields the same text under schema 2 as under schema 1: anything but a PDF
+    with a page ``split_layer_page`` picks (or with files attached, which aren't looked into).
+    A cached extraction made under schema 1 is taken over only for these (pipeline)."""
+    if p.suffix.lower() != ".pdf":
+        return True
+    import pymupdf
+
+    flags = pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_PRESERVE_LIGATURES
+    try:
+        with pymupdf.open(p) as doc:
+            if doc.needs_pass or doc.embfile_count() or any(
+                    True for page in doc for _a in page.annots(types=[pymupdf.PDF_ANNOT_FILE_ATTACHMENT])):
+                return False
+            for page in doc:
+                text = page.get_text("text", flags=flags) or ""
+                if len(text.strip()) >= MIN_TEXT_CHARS and split_layer_page(page, text):
+                    return False
+    except Exception:
+        return False
+    return True
+
+
 def _pdf(src: Path | bytes, depth: int = 0, budget: list[int] | None = None) -> Extracted:
     """``budget`` holds how many more attached files may be read, shared by every level."""
     import pymupdf
@@ -463,10 +542,22 @@ def _pdf(src: Path | bytes, depth: int = 0, budget: list[int] | None = None) -> 
             raise SafeError("A PDF is password-protected.")
         ex = Extracted(text="", kind="pdf", pages=doc.page_count)
         parts = []
+        split = 0
         for i, page in enumerate(doc, 1):
             text = page.get_text("text", flags=flags) or ""
             chunk = [f"--- page {i} ---"]
-            if len(text.strip()) >= MIN_TEXT_CHARS:
+            # A split layer over a full-page picture: the page is OCR'd whole, and read as a
+            # scanned page when that reads it normally. Otherwise it is read as before. At the
+            # picture's DPI, not a scan's: schema 1 OCR'd the picture (with the text drawn on
+            # it) at REGION_DPI, so the page loses nothing that reading had.
+            whole = None
+            if len(text.strip()) >= MIN_TEXT_CHARS and split_layer_page(page, text):
+                rgb = _pixmap_to_rgb(page.get_pixmap(dpi=_ocr_dpi(page.rect, REGION_DPI), alpha=False))
+                layout = ocr_layout(rgb)
+                if _reads_better(text, layout.text):
+                    whole = (rgb, layout)
+                    split += 1
+            if whole is None and len(text.strip()) >= MIN_TEXT_CHARS:
                 ex.text_pages += 1
                 chunk.append(text.strip())
                 page_area = abs(page.rect.width * page.rect.height) or 1.0
@@ -490,13 +581,20 @@ def _pdf(src: Path | bytes, depth: int = 0, budget: list[int] | None = None) -> 
                             chunk.append("[text in embedded image]\n" + found)
             else:
                 ex.ocr_pages += 1
-                rgb = _pixmap_to_rgb(page.get_pixmap(dpi=_ocr_dpi(page.rect, PAGE_DPI), alpha=False))
-                layout = ocr_layout(rgb)
+                if whole is None:
+                    rgb = _pixmap_to_rgb(page.get_pixmap(dpi=_ocr_dpi(page.rect, PAGE_DPI), alpha=False))
+                    layout = ocr_layout(rgb)
+                else:
+                    rgb, layout = whole
                 found = layout.text
                 if depth == 0:
                     ex.regions.append(OcrRegion("pdf-page", layout, page=i - 1, size=(rgb.shape[1], rgb.shape[0])))
                 chunk.append("[OCR]\n" + found if found.strip() else "[OCR found no text on this page]")
             parts.append("\n".join(chunk))
+        if split:
+            ex.notes.append(f"{split} page(s) have a text layer split into scraps (words broken by spaces the page "
+                            "doesn't show) over a full-page picture. They were read by OCR, like scanned pages, and "
+                            "the redacted copy shows them as pictures.")
         try:
             attached = _attached_files(doc)
         except Exception:

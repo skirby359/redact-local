@@ -215,7 +215,7 @@ def _residue(text: str, finder: _Finder, hidden: list[str]) -> int:
 def _pdf(src: Path, out: Path, finder: _Finder, result: ExhibitResult) -> None:
     import pymupdf
 
-    from redact_local.extract import MIN_TEXT_CHARS, PAGE_DPI, _ocr_dpi, _pixmap_to_rgb
+    from redact_local.extract import MIN_TEXT_CHARS, PAGE_DPI, _ocr_dpi, _pixmap_to_rgb, split_layer_page
 
     try:
         doc = pymupdf.open(src)
@@ -232,7 +232,8 @@ def _pdf(src: Path, out: Path, finder: _Finder, result: ExhibitResult) -> None:
             hidden: list[str] = []
             n_before = result.masked + result.withheld
             text = page.get_text("text") or ""
-            used_ocr = len(text.strip()) < MIN_TEXT_CHARS
+            # A split text layer over a full-page picture is OCR'd too: its names may not match.
+            used_ocr = len(text.strip()) < MIN_TEXT_CHARS or split_layer_page(page, text)
             # Text layer: exact character boxes.
             for line_chars in _text_lines(page):
                 s = "".join(c for c, _r in line_chars)

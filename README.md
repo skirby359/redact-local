@@ -515,7 +515,8 @@ folder Claude reads holds text only; `publish` is the only way they leave the ma
 - **PDF**: pages with a text layer get true redaction: the text under each box is removed,
   not covered, and picture pixels under it are blacked out. Each box is labelled with its
   placeholder. Scanned pages get black boxes from the OCR and are then **flattened to a
-  picture**, so no hidden text survives. Attachments, comments, form fields, links,
+  picture**, so no hidden text survives. So do pages read as scanned pages because their text
+  layer is split into scraps (see below). Attachments, comments, form fields, links,
   bookmarks, thumbnails and JavaScript are removed.
 - **Images**: black boxes from the OCR, saved without EXIF or other metadata.
 
@@ -884,7 +885,9 @@ and could hand you different OCR text. It is now keyed by `EXTRACT_SCHEMA`, a nu
 by the OCR models (the `rapidocr-onnxruntime` version and the Cyrillic model). Raising it
 makes every matter read its files again once, and re-opens cleared files whose text came
 out differently. Schema 1 is the text 0.4.0 yields, so cache entries written by 0.4.0 are
-taken over as they are instead of being read again.
+taken over as they are instead of being read again. Schema 2 reads a PDF page whose text
+layer is split into scraps over a full-page picture by OCR (below); every other file reads
+as under schema 1, so its schema-1 entry is taken over too and only those PDFs are read again.
 
 The files: `_redact\manifest.json` gains a `sources` map (per source file: SHA-256 of the
 original and of its text, the redacted intervals as text offsets, the intervals that show
@@ -1109,6 +1112,16 @@ venv, so lift it while updating packages).
   rest are counted as "not opened"; one that can't be read makes the run partial (exit 4).
 - PDF comments (sticky notes, comments on highlights) aren't extracted. Text boxes drawn on
   the page are.
+- A PDF text layer can be split into scraps the page doesn't show: words broken by spaces
+  that take no room ("Qu en ti n" for a printed "Quentin"), as some web-page and design
+  exports write it. Names in such a layer don't match, and a picture filling the page under
+  it used to be OCR'd too, reading the same text a second time. A page like that (35% or
+  more of its 40+ words one or two letters long, one picture covering it) is OCR'd whole, at
+  the 200 DPI used for pictures, so it reads exactly what the picture's OCR read before; if
+  OCR reads it normally (at least 10 points fewer short words, and 70% of the letters) the
+  page is read as a scanned page: OCR text only, marked `[OCR]` so the OCR rules apply, and
+  flattened to a picture in the redacted copy. The review sheet's Files notes say how many
+  pages. A split layer with no full-page picture is still read as it is.
 - DOCX: everything that holds text is read (see [What gets detected](#what-gets-detected)),
   but not embedded objects (an embedded spreadsheet, a chart's data). Pictures placed in the file
   (a screenshot pasted under a caption) are OCR'd where they sit and marked
