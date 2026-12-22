@@ -693,12 +693,13 @@ def _extractor_fingerprint() -> str:
 # differently (extract.py): schema 2 a PDF with a split text layer over a full-page picture,
 # schema 3 a PDF that spells words out one letter at a time, schema 4 a PDF with a searchable
 # scan's page (a hidden text layer) or a picture on a page turned by its /Rotate, schema 5 a
-# Word file with pictures, schema 6 an email whose body shows a picture (5 and 6 also a PDF
-# with files attached). So an entry written under one of these, or under schema 1 to 5 itself,
+# Word file with pictures, schema 6 an email whose body shows a picture, schema 7 a PDF whose
+# text layer can't be turned into letters (5 to 7 also a PDF with files attached). So an entry
+# written under one of these, or under schema 1 to 6 itself,
 # is taken over (_extract_cached) for a file no later schema reads differently
 # (extract.same_as_schema) instead of the file being read again. Entries written by any other
 # code are not recognized and are read again once. Delete this, and the lines that use it,
-# when EXTRACT_SCHEMA leaves 6.
+# when EXTRACT_SCHEMA leaves 7.
 _FINGERPRINTS_0_4_0 = {
     False: ("a551d9558385a0a8", "d1b86ac900ba0222"),
     True: ("aaaedbc463e48899", "71947d87f6bef659"),
@@ -707,18 +708,18 @@ _FINGERPRINTS_0_4_0 = {
 
 def _earlier_fingerprints() -> tuple[tuple[str, int], ...]:
     """(fingerprint, schema) of earlier code whose cached extractions may still be good (see
-    above), newest first: schema 5's to 1's under today's OCR models, then 0.4.0's (schema 1,
+    above), newest first: schema 6's to 1's under today's OCR models, then 0.4.0's (schema 1,
     default models only). ``_extract_cached`` takes one over only for a file
     ``extract.same_as_schema`` clears for its schema."""
     import hashlib
 
     from redact_local import extract as ex
 
-    if ex.EXTRACT_SCHEMA != 6:
+    if ex.EXTRACT_SCHEMA != 7:
         return ()
-    # Schema 1's to 5's fingerprints name the models (ocr_models_id), so they serve any set.
+    # Schema 1's to 6's fingerprints name the models (ocr_models_id), so they serve any set.
     earlier = tuple((hashlib.sha256(f"extract schema {n}; {ex.ocr_models_id()}".encode()).hexdigest()[:16], n)
-                    for n in (5, 4, 3, 2, 1))
+                    for n in (6, 5, 4, 3, 2, 1))
     # 0.4.0 read with the default models only: under another set its entries are other text.
     if ex.ocr_models() != ocrmodels.DEFAULT:
         return earlier

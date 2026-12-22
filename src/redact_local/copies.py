@@ -630,7 +630,7 @@ def _pdf_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResul
             text = page.get_text("text", flags=flags) or ""
             if len(text.strip()) < MIN_TEXT_CHARS or i in scanned:
                 # A scanned page, or one extraction read as one (a split text layer over a
-                # full-page picture): box what OCR read, then keep only the picture.
+                # full-page picture, a layer that can't be turned into letters): box what OCR read, then keep only the picture.
                 pix = page.get_pixmap(dpi=_ocr_dpi(page.rect, PAGE_DPI), alpha=False)
                 img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
                 reg = scanned.get(i)

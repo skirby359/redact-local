@@ -174,7 +174,6 @@ def test_a_picture_that_could_not_be_read_is_counted_without_values(matter, tmp_
 # ── the extraction cache: schema 6 ──
 
 def test_schema_6_changes_only_emails_with_body_pictures_and_pdfs_with_attached_files(tmp_path):
-    assert extract.EXTRACT_SCHEMA == 6
     plain = plain_email(tmp_path / "plain.eml")
     inline = inline_email(tmp_path / "inline.eml", tmp_path)
     bare = outlook_email(tmp_path / "bare.eml", tmp_path, attach=False)
@@ -199,7 +198,7 @@ def test_earlier_cache_entries_are_taken_over_unless_schema_6_reads_the_email_di
         return hashlib.sha256(f"extract schema {n}; {extract.ocr_models_id()}".encode()).hexdigest()[:16]
 
     earlier = pipeline._earlier_fingerprints()
-    assert earlier[:5] == tuple((under(n), n) for n in (5, 4, 3, 2, 1)) and len(earlier) == 7
+    assert earlier[1:6] == tuple((under(n), n) for n in (5, 4, 3, 2, 1)) and len(earlier) == 8
     cache = tmp_path / "cache"
     cache.mkdir()
     plain = plain_email(tmp_path / "plain.eml")

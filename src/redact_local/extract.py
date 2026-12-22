@@ -1,7 +1,8 @@
 """Turn a source file into plain text, on this machine.
 
 - PDF: PyMuPDF text layer. A page with (almost) no text is rendered and OCR'd, and so is a
-  searchable scan's page, whose text layer the page doesn't show (hidden_layer_page), and a
+  searchable scan's page, whose text layer the page doesn't show (hidden_layer_page), a page
+  whose text layer has no letters behind its glyphs (unreadable_layer_page), and a
   page whose text layer is split into scraps over a full-page picture (split_layer_page).
   Large images on a text page are OCR'd too, so text inside an embedded
   screenshot isn't lost. Files attached to the PDF are read as well: a PDF
@@ -103,9 +104,11 @@ SNIFF_MAX_BYTES = 64 * 2**20   # an attached file with no usable extension is on
 # 6: the pictures an email's body shows are OCR'd (PICTURE_HEAD to PICTURE_END, after the body),
 #    and a picture Outlook puts beside the body with no file attached is one of them rather than
 #    an attachment.
-# Nothing else changed in 2 to 6: an entry made under an earlier schema is taken over for a
+# 7: a PDF page whose text layer has no letters behind its glyphs (a re-saved PDF whose fonts
+#    lost their Unicode maps) is read by OCR, as a scanned page (unreadable_layer_page).
+# Nothing else changed in 2 to 7: an entry made under an earlier schema is taken over for a
 # file same_as_schema clears (pipeline._extract_cached).
-EXTRACT_SCHEMA = 6
+EXTRACT_SCHEMA = 7
 
 # The lines around text OCR'd from a picture inside a file (see the module's docstring).
 PICTURE_HEAD = "[text in embedded image]"
@@ -913,6 +916,35 @@ def hidden_layer_page(page, text: str) -> bool:
     return total > 0 and hidden >= HIDDEN_SHARE * total
 
 
+# A PDF draws glyphs, and a font's Unicode map says which letters they are. Some programs drop
+# that map when they save a PDF again (Ghostscript can): the page looks the same, but nothing
+# says what its glyphs mean, and MuPDF hands out the glyph numbers as if they were characters.
+# Names in that gibberish can't be matched, and a redacted copy would still show them. Such a
+# page is read like a scanned one, by OCR, without the layer. In ordinary PDFs a few percent of
+# the characters at most have no letter known (bullets, tick boxes). A page where only a few
+# words are in such a font stays under the share and is read from its layer.
+UNREADABLE_SHARE = 0.10        # this share of the layer's characters have no letter known...
+UNREADABLE_OCR_LETTERS = 0.7   # ...and OCR of the page reads this share of the letters that are known
+
+
+def _known_text(page) -> str:
+    """The page's text layer with U+FFFD for each character MuPDF knows no letter for (by
+    default it gives the glyph's number in the font instead)."""
+    import pymupdf
+
+    flags = pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_PRESERVE_LIGATURES & ~pymupdf.TEXT_CID_FOR_UNKNOWN_UNICODE
+    return page.get_text("text", flags=flags) or ""
+
+
+def unreadable_layer_page(page, text: str) -> bool:
+    """True for a text page whose layer mostly can't be turned into letters: it is OCR'd whole
+    (``_pdf``, ``exhibit``). ``text``: the page's text layer."""
+    if len(text.strip()) < MIN_TEXT_CHARS:
+        return False
+    known = [c for c in _known_text(page) if not c.isspace()]
+    return bool(known) and known.count("\ufffd") >= UNREADABLE_SHARE * len(known)
+
+
 def _pdf_pages_same(p: Path, schema: int) -> bool:
     """Steps 1 to 3 of ``same_as_schema``, which read PDF pages differently: whether ``p`` yields
     the same text under schema 4 as under ``schema`` (1, 2 or 3). Schema 2 reads a PDF with a
@@ -1000,15 +1032,34 @@ def same_as_schema_5(p: Path) -> bool:
     return True
 
 
+def same_as_schema_6(p: Path) -> bool:
+    """Whether ``p`` yields the same text under schema 7 as under schema 6: anything but a PDF
+    with a page whose text layer can't be turned into letters (``unreadable_layer_page``, OCR'd
+    now) or with files attached (one may be such a PDF). A file that can't be looked into counts
+    as changed."""
+    if p.suffix.lower() != ".pdf":
+        return True
+    if _attaches_files(p):
+        return False
+    import pymupdf
+
+    try:
+        with pymupdf.open(p) as doc:
+            return not any(unreadable_layer_page(page, page.get_text("text") or "") for page in doc)
+    except Exception:
+        return False
+
+
 def same_as_schema(p: Path, schema: int) -> bool:
-    """Whether ``p`` yields today's text under ``schema`` (1 to 5): no step since changed it. A
+    """Whether ``p`` yields today's text under ``schema`` (1 to 6): no step since changed it. A
     cached extraction made under ``schema`` is taken over only then (pipeline._extract_cached).
     Steps 1 to 3 read PDF pages differently (``_pdf_pages_same``), step 4 Word files with
-    pictures (``same_as_schema_4``) and step 5 emails whose body shows a picture
-    (``same_as_schema_5``); 4 and 5 also a PDF with files attached."""
+    pictures (``same_as_schema_4``), step 5 emails whose body shows a picture
+    (``same_as_schema_5``) and step 6 PDFs with an unreadable text layer
+    (``same_as_schema_6``); 4 to 6 also a PDF with files attached."""
     if schema < 4 and not _pdf_pages_same(p, schema):
         return False
-    steps = {4: same_as_schema_4, 5: same_as_schema_5}   # step n: from schema n to n + 1
+    steps = {4: same_as_schema_4, 5: same_as_schema_5, 6: same_as_schema_6}   # step n: from schema n to n + 1
     return all(steps[n](p) for n in range(max(schema, 4), EXTRACT_SCHEMA))
 
 
@@ -1028,14 +1079,24 @@ def _pdf(src: Path | bytes, depth: int = 0, budget: list[int] | None = None) -> 
             raise SafeError("A PDF is password-protected.")
         ex = Extracted(text="", kind="pdf", pages=doc.page_count)
         parts = []
-        split = spelled = hidden = kept = 0
+        split = spelled = hidden = kept = unreadable = unread_kept = 0
         for i, page in enumerate(doc, 1):
             text = page.get_text("text", flags=flags) or ""
             chunk = [f"--- page {i} ---"]
             whole = None
+            # A layer with no letters behind its glyphs: OCR'd whole at the scan DPI. OCR that
+            # reads clearly less than the part of the layer that can be read doesn't replace it.
+            if unreadable_layer_page(page, text):
+                rgb = _pixmap_to_rgb(page.get_pixmap(dpi=_ocr_dpi(page.rect, PAGE_DPI), alpha=False))
+                layout = ocr_layout(rgb)
+                if _letters(layout.text) >= UNREADABLE_OCR_LETTERS * _letters(_known_text(page)):
+                    whole = (rgb, layout)
+                    unreadable += 1
+                else:
+                    unread_kept += 1
             # A searchable scan: OCR'd whole at the scan DPI, as the same scan without its layer
             # would be, and read as a scanned page unless OCR reads clearly less than the layer.
-            if hidden_layer_page(page, text):
+            if whole is None and hidden_layer_page(page, text):
                 rgb = _pixmap_to_rgb(page.get_pixmap(dpi=_ocr_dpi(page.rect, PAGE_DPI), alpha=False))
                 layout = ocr_layout(rgb)
                 if _letters(layout.text) >= HIDDEN_OCR_LETTERS * _letters(text):
@@ -1094,6 +1155,14 @@ def _pdf(src: Path | bytes, depth: int = 0, budget: list[int] | None = None) -> 
                     ex.regions.append(OcrRegion("pdf-page", layout, page=i - 1, size=(rgb.shape[1], rgb.shape[0])))
                 chunk.append("[OCR]\n" + found if found.strip() else "[OCR found no text on this page]")
             parts.append("\n".join(chunk))
+        if unreadable:
+            ex.notes.append(f"{unreadable} page(s) have a text layer that can't be read (the PDF's fonts don't say which "
+                            "letters they show, as when a program saves a PDF again and drops that). They were read by "
+                            "OCR, like scanned pages, and the redacted copy shows them as pictures.")
+        if unread_kept:
+            ex.notes.append(f"{unread_kept} page(s) have a text layer that is partly unreadable, and OCR of the page reads "
+                            "much less than the rest of it. They were read from the layer: look at these pages "
+                            "yourself, since a name in the unreadable part can't be found.")
         if hidden:
             ex.notes.append(f"{hidden} page(s) are scans with a hidden text layer (the scanner's own OCR, which the "
                             "page doesn't show). They were read once, by OCR, like scanned pages, without that layer, "
