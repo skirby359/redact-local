@@ -55,7 +55,7 @@ def test_licence_number_beside_a_dol_licence_label():
     det = patterns.driver_licenses_near_label
     after = ("Name of person granting Power of Attorney Driver license/ID card number (Area code) Phone number\n"
              "Zed Fakerton QXZ-98-7654 (555) 555-0100\n")
-    above = "QXL-12-3456\nWashington driver license/ID card number\n11/11/2026\n"
+    above = "QXL-12-3456\nWashington driver license/ID card number\n01/02/2020\n"
     garbled = "Name af person ganting Powar Drivar Iicense/lD card rumber (Area code) Phone number\nZed Fakerton QXL|-12-3456\n"
     owner = "Zed Fakerton QXZ-98-7654\nTYPE or PRINT registered owner name licanbe or (D card numbe! Phone\n"
     assert _detector_hits(det, after) == [("QXZ-98-7654", "DRIVER-LICENSE")]
@@ -69,7 +69,7 @@ def test_licence_number_beside_a_dol_licence_label():
     # Not a form code, a rule citation, a date, a deal number, a phone, a VIN, or a WDL number
     # (the WA detector has that one).
     near = ("Washington driver license/ID card number\n"
-            "TD-420-047 (R/8/16)WA WAC 308-56A-315 11-11-26 DEAL# 33974 555-0100 1FAKE23456XY78901 WDLFAKE0X12Q\n")
+            "TD-420-047 (R/8/16)WA WAC 308-56A-315 01-02-20 DEAL# 12345 555-0100 1FAKE23456XY78901 WDLFAKE0X12Q\n")
     assert not _detector_hits(det, near)
 
 
