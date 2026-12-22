@@ -99,11 +99,27 @@ def outputs(m: Path) -> dict[str, str]:
     return {str(p.relative_to(d)): p.read_text(encoding="utf-8") for p in sorted(d.rglob("*.txt"))}
 
 
+# The fonts test pictures are drawn in, the first one found: Windows's own; then Arial's
+# metric twin Liberation Sans (on Linux: the fonts-liberation package, which CI installs) or
+# Arial on a Mac. OCR reads the short "Hello" in the tests' screenshots at about 0.83
+# confidence in these, just over the copy trust threshold (0.80). Without one, the pictures
+# are drawn in Pillow's built-in font, where it read 0.72 (DejaVu Sans did little better), so
+# the copies are withheld and the tests that expect one fail.
+_WINDOWS_FONTS = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+FONT_FILES = (
+    *(_WINDOWS_FONTS / name for name in ("arial.ttf", "segoeui.ttf", "calibri.ttf")),
+    *(Path(d) / "LiberationSans-Regular.ttf" for d in (
+        "/usr/share/fonts/truetype/liberation", "/usr/share/fonts/liberation-sans",
+        Path.home() / ".local" / "share" / "fonts")),
+    Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+    Path("/Library/Fonts/Arial.ttf"),
+)
+
+
 def font(size: int = 40):
     from PIL import ImageFont
 
-    for name in ("arial.ttf", "segoeui.ttf", "calibri.ttf"):
-        path = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / name
+    for path in FONT_FILES:
         if path.is_file():
             return ImageFont.truetype(str(path), size)
     return ImageFont.load_default(size=size)

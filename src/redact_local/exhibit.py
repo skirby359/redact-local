@@ -254,16 +254,23 @@ def _pdf(src: Path, out: Path, finder: _Finder, result: ExhibitResult) -> None:
                         hidden.append("".join(ch for ch in s[ha:hb] if ch.isalnum()))
                         _count(result, mode)
                         result.by_text += 1
-            # Scanned page: OCR boxes.
+            # Scanned page: OCR boxes. OCR reads the page as it shows: a scan saved sideways and
+            # turned upright by its /Rotate is read upright (sideways, OCR can miss a whole line,
+            # and a value it never reads is neither masked nor counted). Its boxes are turned back
+            # to the plain page coordinates the redactions use.
             if used_ocr:
                 result.ocr_pages += 1
-                dpi = _ocr_dpi(page.rect, PAGE_DPI)
-                pix = page.get_pixmap(dpi=dpi, alpha=False)
-                sx, sy = page.rect.width / pix.width, page.rect.height / pix.height
+                if rotation:
+                    page.set_rotation(rotation)
+                shown, unturn = page.rect, page.derotation_matrix
+                pix = page.get_pixmap(dpi=_ocr_dpi(shown, PAGE_DPI), alpha=False)
+                if rotation:
+                    page.set_rotation(0)
+                sx, sy = shown.width / pix.width, shown.height / pix.height
                 lines = _ocr_lines(_pixmap_to_rgb(pix))
                 for x0, y0, x1, y1 in _ocr_boxes(lines, finder, result):
-                    page.add_redact_annot(pymupdf.Rect(page.rect.x0 + x0 * sx, page.rect.y0 + y0 * sy,
-                                                       page.rect.x0 + x1 * sx, page.rect.y0 + y1 * sy), fill=(0, 0, 0))
+                    box = pymupdf.Rect(shown.x0 + x0 * sx, shown.y0 + y0 * sy, shown.x0 + x1 * sx, shown.y0 + y1 * sy)
+                    page.add_redact_annot(box * unturn, fill=(0, 0, 0))
                 for x0, y0, x1, y1, line in lines:
                     for a, b, cat in finder.find(line):
                         ha, hb, _m = finder.hidden(line, a, b, cat)

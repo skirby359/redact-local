@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from conftest import CONFIG, LETTER, assert_no_secrets, cli, outputs, run
@@ -22,6 +23,7 @@ FILES = {
     "sub/memo.txt": "Memo for Quentin Fakerton about the parking space.\n",
 }
 OUTPUTS = ["letter.txt.txt", "note.txt.txt", "sub/memo.txt.txt"]
+MEMO = str(Path("sub") / "memo.txt")   # as the manifest keys it: with this system's separator
 
 
 def _matter(tmp_path, profile: str = "client", files: dict | None = None, names_txt: str = NAMES):
@@ -110,7 +112,7 @@ def test_state_of_a_file_against_its_record():
 def test_the_manifest_records_each_source_without_values(tmp_path):
     m = _matter(tmp_path)
     manifest = json.loads((m / "_redact" / "manifest.json").read_text(encoding="utf-8"))
-    assert set(manifest["sources"]) == set(manifest["outputs"]) == {"letter.txt", "note.txt", "sub\\memo.txt"}
+    assert set(manifest["sources"]) == set(manifest["outputs"]) == {"letter.txt", "note.txt", MEMO}
     rec = manifest["sources"]["letter.txt"]
     assert set(rec) == {"sha256", "text_sha256", "name_sha256", "covered", "name_covered", "left_in", "name_left_in",
                         "decision", "output", "output_sha256", "copy_sha256", "copy", "copy_basis", "miss_keys"}
@@ -120,7 +122,7 @@ def test_the_manifest_records_each_source_without_values(tmp_path):
     assert [text[a:b] for a, b in rec["covered"]] == ["Quentin Fakerton", "Marisol Testwell"]
     assert rec["name_covered"] == [[]] and rec["output"] == "letter.txt.txt"
     assert rec["output_sha256"] == ledger.file_hash(m / "redacted" / "letter.txt.txt") and rec["copy_sha256"] == ""
-    assert len(manifest["sources"]["sub\\memo.txt"]["name_covered"]) == 2          # a folder part and the file's name
+    assert len(manifest["sources"][MEMO]["name_covered"]) == 2         # a folder part and the file's name
     assert all(len(k) == 12 for r in manifest["sources"].values() for k in r["miss_keys"])
     assert_no_secrets(json.dumps(list(manifest["sources"].values())))
     # A run on one file leaves the other files' records as they were.

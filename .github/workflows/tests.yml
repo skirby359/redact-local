@@ -47,9 +47,12 @@ jobs:
           mkdir -p .model
           curl -sSfL -o ".model/$MODEL_WHEEL" "$MODEL_URL"
 
-      - name: System libraries (OpenCV, used by RapidOCR)
+      # OpenCV (used by RapidOCR) needs libgl1 and libglib2.0-0. The tests draw their pictures
+      # in Liberation Sans, Arial's metric twin (tests/conftest.py FONT_FILES), as they do in
+      # Arial on Windows.
+      - name: System libraries and the test font
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0 fonts-liberation
 
       - name: Install
         shell: bash
