@@ -140,14 +140,14 @@ def test_earlier_cache_entries_are_taken_over_unless_schema_5_reads_the_file_dif
         return hashlib.sha256(f"extract schema {n}; {extract.ocr_models_id()}".encode()).hexdigest()[:16]
 
     earlier = pipeline._earlier_fingerprints()
-    assert earlier[1:5] == tuple((under(n), n) for n in (4, 3, 2, 1)) and len(earlier) == 7
-    assert all(schema == 1 for _fp, schema in earlier[5:])                 # 0.4.0's
+    assert earlier[2:6] == tuple((under(n), n) for n in (4, 3, 2, 1)) and len(earlier) == 8
+    assert all(schema == 1 for _fp, schema in earlier[6:])                 # 0.4.0's
     cache = tmp_path / "cache"
     cache.mkdir()
     plain = word_file(tmp_path / "plain.docx", tmp_path, picture=False)
     shot = word_file(tmp_path / "shot.docx", tmp_path)
     pdf = text_pdf(tmp_path / "letter.pdf", tmp_path)
-    old = {plain: under(4), shot: under(4), pdf: earlier[5][0]}
+    old = {plain: under(4), shot: under(4), pdf: earlier[6][0]}
     for p, fp in old.items():
         with (cache / f"{hashlib.sha256(fp.encode() + p.read_bytes()).hexdigest()}.pkl").open("wb") as fh:
             pickle.dump(extract.Extracted(text="read earlier", kind="old"), fh)

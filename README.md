@@ -576,7 +576,7 @@ folder Claude reads holds text only; `publish` is the only way they leave the ma
   not covered, and picture pixels under it are blacked out. Each box is labelled with its
   placeholder. Scanned pages get black boxes from the OCR and are then **flattened to a
   picture**, so no hidden text survives. So do pages read as scanned pages because they are
-  a searchable scan's or their text layer is split into scraps (see below); such a page is
+  a searchable scan's or their text layer is split into scraps or can't be read (see below); such a page is
   also boxed wherever its own text layer holds a redacted value, so a name the scanner read
   where RapidOCR misread it is still covered. Attachments, comments, form fields, links,
   bookmarks, thumbnails and JavaScript are removed.
@@ -959,8 +959,9 @@ before, the crop OCR'd could be another part of the page, so a name in that pict
 unread. Schema 5 ends the text read from each picture in a Word file with an
 `[end of text in embedded image]` line, so the OCR rules stop where the typed text resumes
 (below). Schema 6 OCRs the pictures an email's body shows (below), between the same two lines.
-Every other file reads as before, so its entry from 0.4.0 or schema 1 to 5 is taken over and
-only the files a later schema reads differently are read again: the PDFs schemas 2 to 4 read
+Schema 7 reads a PDF page whose text layer can't be turned into letters by OCR (below).
+Every other file reads as before, so its entry from 0.4.0 or schema 1 to 6 is taken over and
+only the files a later schema reads differently are read again: the PDFs schemas 2 to 4 and 7 read
 differently (telling which those are opens each PDF and reads its text layer, without OCR),
 Word files with any picture in them (from before schema 5), emails whose body shows any
 picture (from before schema 6), and PDFs with attached files (one may be such a Word file or
@@ -1250,6 +1251,17 @@ venv, so lift it while updating packages).
   searchable scan with a stamp, a signature or a faint line now gets its copy withheld, where
   the copy used to be redacted through the layer and kept untested. `exhibit` OCRs such pages
   as well as boxing their layer.
+- A PDF page can look normal while its **text layer can't be read**: a PDF draws glyphs, and
+  a font's Unicode map says which letters they are. Some programs drop that map when they save
+  a PDF again (Ghostscript can). The layer then comes out as stray symbols, so no name in it
+  could be found, the symbols turned up in `names.txt`, and the redacted copy still showed
+  the names. A page where 10% or more of the characters have no letter known is now read like
+  a scanned page: OCR of the whole page at 300 DPI, marked `[OCR]`, without the layer, and
+  flattened to a picture in the redacted copy; `exhibit` OCRs it too. If part of the layer is
+  readable and OCR reads less than 70% of that part, the page is read from the layer as before,
+  and the review sheet's Files notes say to look at it. Not caught: a page with only a few
+  words in such a font (under 10% of its characters), and a font whose map gives the wrong
+  letters rather than none.
 - DOCX: everything that holds text is read (see [What gets detected](#what-gets-detected)),
   but not embedded objects (an embedded spreadsheet, a chart's data). Pictures placed in the file
   (a screenshot pasted under a caption) are OCR'd where they sit, from a
@@ -1305,7 +1317,7 @@ Cyrillic OCR and Cyrillic names (the OCR tests skip when the model isn't install
 OCR model sets (the setting, the cache fingerprint per set, a set that isn't installed or
 whose file differs, and reading, redacting and blacking out with PP-OCRv6 when it is installed),
 PDF text layer and scanned-page fallback, words spelled out one letter at a time (form boxes,
-wide gaps), searchable scans and split text layers read once, pages turned by `/Rotate` (a
+wide gaps), searchable scans and split text layers read once, text layers that can't be read, pages turned by `/Rotate` (a
 picture OCR'd, a split layer found, a picture's name blacked out in the copy, an exhibit of a
 turned scan, read as shown), files attached to PDFs (portfolios, paperclips, nesting, unreadable attachments),
 EML and DOCX, restore round trips (text and DOCX) and
