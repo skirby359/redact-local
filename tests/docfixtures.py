@@ -72,27 +72,28 @@ def make_docx(path: Path, tmp_path: Path) -> Path:
     return path
 
 
-def _add_footnote(data: bytes, text: str) -> bytes:
-    footnotes = (
+def _add_footnote(data: bytes, text: str, kind: str = "footnote") -> bytes:
+    """``kind`` is "footnote" or "endnote"."""
+    notes = (
         f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        f'<w:footnotes xmlns:w="{W}">'
-        f'<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>'
-        f'<w:footnote w:id="1"><w:p><w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p></w:footnote>'
-        f'</w:footnotes>')
+        f'<w:{kind}s xmlns:w="{W}">'
+        f'<w:{kind} w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:{kind}>'
+        f'<w:{kind} w:id="1"><w:p><w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p></w:{kind}>'
+        f'</w:{kind}s>')
     src = zipfile.ZipFile(io.BytesIO(data))
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for item in src.infolist():
             body = src.read(item.filename)
             if item.filename == "[Content_Types].xml":
-                body = body.replace(b"</Types>", b'<Override PartName="/word/footnotes.xml" ContentType="application/'
-                                    b'vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/></Types>')
+                body = body.replace(b"</Types>", (f'<Override PartName="/word/{kind}s.xml" ContentType="application/'
+                                    f'vnd.openxmlformats-officedocument.wordprocessingml.{kind}s+xml"/></Types>').encode())
             elif item.filename == "word/_rels/document.xml.rels":
-                body = body.replace(b"</Relationships>", b'<Relationship Id="rIdFn1" Type="http://schemas.'
-                                    b'openxmlformats.org/officeDocument/2006/relationships/footnotes" '
-                                    b'Target="footnotes.xml"/></Relationships>')
+                body = body.replace(b"</Relationships>", ('<Relationship Id="rIdFn1" Type="http://schemas.'
+                                    f'openxmlformats.org/officeDocument/2006/relationships/{kind}s" '
+                                    f'Target="{kind}s.xml"/></Relationships>').encode())
             z.writestr(item, body)
-        z.writestr("word/footnotes.xml", footnotes)
+        z.writestr(f"word/{kind}s.xml", notes)
     return out.getvalue()
 
 
