@@ -11,10 +11,26 @@ own text, through the same normalization with an offset map (textnorm.normalize_
 and the hits are mapped back. Every occurrence is redacted, which can redact a little more
 than the text output did (a word that is a name in one place and a word in another).
 
+The search has to find what the text output covered, or the copy shows it. What the text
+covers isn't always a tidy value: one redaction can run from a page number over blank lines to
+the address in the footer, or from the year of a letter's date over the recipient's name to
+their street. So:
+
+- each value's pattern is made from how the text wrote it (``Matcher``): its own gaps, however
+  wide, and the letters or digits it was glued to;
+- a Word file is searched as one text, in the order it was read, not paragraph by paragraph;
+- the values the matter knows (key.csv, names.txt: ``check.known_values``) are looked for too,
+  unless this file's text output shows them (``known``);
+- a value the text output redacted that was found nowhere in the document while its copy was
+  made withholds the copy: something in it could not be matched up (``Matcher.unfound``).
+
+A page the run blanked whole (an identity document, a names.txt PAGES line) is not searched: it
+is left out of the copy, and a page saying so stands in its place.
+
 - Word: values in every story part (body, headers, footers, footnotes, endnotes, comments,
   text boxes, content controls) are replaced by their placeholder in the first run they
-  touch, keeping its formatting; a value split across runs is handled. Tracked changes are
-  accepted. Pictures get black boxes where OCR read a redacted value.
+  touch, keeping its formatting; a value split across runs or paragraphs is handled. Tracked
+  changes are accepted. Pictures get black boxes where OCR read a redacted value.
 - PDF: pages with a text layer get true redaction (PyMuPDF redaction annotations, applied:
   the text under the box is removed and picture pixels are blacked out), each box labelled
   with its placeholder. Scanned pages get black boxes from the OCR (and from their own text
@@ -57,6 +73,7 @@ from dataclasses import dataclass  # noqa: E402
 from pathlib import Path  # noqa: E402
 from urllib.parse import unquote  # noqa: E402
 
+from redact_local import patterns  # noqa: E402
 from redact_local.errors import SafeError  # noqa: E402
 from redact_local.textnorm import normalize_with_map  # noqa: E402
 
@@ -84,7 +101,11 @@ _PLACEHOLDER = re.compile(r"\[[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*\]")
 #    value (a searchable scan's hidden layer, a split layer), not only where OCR read one.
 #    And a page turned by its /Rotate with a value in a picture gets its copy (boxes turned
 #    back to where the page stores the picture), where it got none.
-COPY_SCHEMA = 2
+# 3: a value the text output covered in one piece with a wide gap in it, across Word paragraphs
+#    or glued to other letters is found; known values the text output doesn't show are looked
+#    for too; a page blanked whole is left out of the copy; and a copy in which a redacted value
+#    was found nowhere is withheld. Copies made before this can show such values.
+COPY_SCHEMA = 3
 
 
 class NotMade(Exception):
@@ -178,61 +199,125 @@ class CopyResult:
 
 # ── Finding the redacted values again ──────────────────────────────────────
 
-class Matcher:
-    """Finds the values a run redacted in one file, in any text."""
+_GAP = 3        # punctuation or spaces allowed between two words of a value, or more where the text had more
+_GLUE = 12      # letters and digits a value was glued to, remembered on each side
 
-    def __init__(self, values, ordinary: set[str] = frozenset()):
-        """``values``: (value, placeholder, category). ``ordinary``: lowercase English and
-        common words; a one-word value that is one only matches when capitalized."""
-        self.rules: list[tuple[re.Pattern, str, str, bool]] = []   # regex, placeholder, prefilter, capitals only
-        seen = set()
-        for value, ph, cat in sorted(values, key=lambda v: -len(v[0])):
-            key = (value.casefold(), ph)
-            if key in seen or not value.strip():
+
+@dataclass(frozen=True)
+class Value:
+    """A value to look for in a copy, as the text output had it."""
+    text: str
+    placeholder: str
+    category: str
+    before: str = ""       # letters and digits it is glued to, where it stands inside a longer word
+    after: str = ""
+    must: bool = False     # it is in the document's own text, so a copy that finds it nowhere isn't right
+
+
+@dataclass
+class _Rule:
+    regex: re.Pattern
+    placeholder: str
+    word: str              # folded; a text without it can't hold the value
+    accepts: object = None  # a test the matched text must pass, or None
+    must: bool = False
+    found: bool = False
+
+
+def _capitalized(match: str) -> bool:
+    return match[:1].isupper()
+
+
+class Matcher:
+    """Finds the values a run redacted in one file, in any text.
+
+    Each value's pattern finds it as the text output had it, whatever that was: with gaps as
+    wide as its own between its words (blank lines, a ruled blank), and inside a longer word
+    where it was glued to one. It also finds the ordinary variations: any case, up to three
+    punctuation or space characters between words."""
+
+    def __init__(self, values, ordinary: set[str] = frozenset(), known=()):
+        """``values``: ``Value``s, or (value, placeholder, category). ``ordinary``: lowercase
+        English and common words; a one-word value that is one only matches when capitalized.
+        ``known``: values the matter knows (``check.Known``), looked for as ``check`` does."""
+        self.rules: list[_Rule] = []
+        seen: dict[tuple, _Rule | None] = {}
+        values = [v if isinstance(v, Value) else Value(*v) for v in values]
+        for v in sorted(values, key=lambda v: -len(v.text)):
+            if not v.text.strip():
                 continue
-            seen.add(key)
-            rule = self._rule(value.strip(), cat, ordinary)
-            if rule is not None:
-                rx, pre, caps = rule
-                self.rules.append((rx, ph, pre, caps))
+            key = (v.text.casefold(), v.placeholder, v.before.casefold(), v.after.casefold())
+            if key not in seen:
+                seen[key] = self._rule(v, ordinary)
+                if seen[key] is not None:
+                    self.rules.append(seen[key])
+            rule = seen[key]
+            # A value looked for only where it is capitalized may never be found: "will" the word.
+            if rule is not None and v.must and (rule.accepts is None or rule.accepts(v.text.strip())):
+                rule.must = True
+        self.rules += [_Rule(k.regex, k.placeholder or "REDACTED", k.word, k.accepts) for k in known]
 
     @staticmethod
-    def _rule(value: str, category: str, ordinary: set[str]):
-        if category in _DIGIT_CATEGORIES:
-            digits = re.sub(r"\D", "", value)
-            if len(digits) >= 4:
-                return re.compile(r"(?<!\d)" + r"[\s().-]{0,3}".join(digits) + r"(?!\d)"), digits[-4:], False
-        tokens = re.findall(r"[^\W_]+", value)
-        if not tokens or sum(len(t) for t in tokens) < 2:
+    def _rule(v: Value, ordinary: set[str]) -> _Rule | None:
+        value = v.text.strip()
+        if v.category in _DIGIT_CATEGORIES:
+            found = list(re.finditer(r"\d", value))
+            if len(found) >= 4:
+                body = found[0].group(0)
+                for a, b in zip(found, found[1:]):
+                    gap = value[a.end():b.start()]
+                    usual = r"[\s().-]{0,3}"
+                    # Written with something else between its digits ("206–555", "ext."): that too.
+                    body += (usual if re.fullmatch(usual, gap) else rf"(?:{usual}|{re.escape(gap)})") + b.group(0)
+                before = rf"(?<={re.escape(v.before)})" if v.before[-1:].isdigit() else r"(?<!\d)"
+                after = rf"(?={re.escape(v.after)})" if v.after[:1].isdigit() else r"(?!\d)"
+                return _Rule(re.compile(before + body + after, re.I), v.placeholder,
+                             "".join(m.group(0) for m in found[-4:]))
+        words = list(re.finditer(r"[^\W_]+", value))
+        if sum(len(w.group(0)) for w in words) < 2:
             return None
-        body = r"[\W_]{0,3}".join(re.escape(t) for t in tokens)
-        caps = len(tokens) == 1 and tokens[0].lower() in ordinary
-        return re.compile(rf"(?<![^\W_]){body}(?![^\W_])", re.I), max(tokens, key=len).casefold(), caps
+        body = re.escape(words[0].group(0))
+        for a, b in zip(words, words[1:]):
+            body += rf"[\W_]{{0,{max(_GAP, b.start() - a.end())}}}" + re.escape(b.group(0))
+        before = rf"(?<={re.escape(v.before)})" if v.before else r"(?<![^\W_])"
+        after = rf"(?={re.escape(v.after)})" if v.after else r"(?![^\W_])"
+        caps = len(words) == 1 and words[0].group(0).lower() in ordinary
+        return _Rule(re.compile(before + body + after, re.I), v.placeholder,
+                     patterns.fold(max((w.group(0) for w in words), key=len)), _capitalized if caps else None)
 
     def __bool__(self) -> bool:
         return bool(self.rules)
 
-    def find(self, text: str) -> list[tuple[int, int, str]]:
-        """(start, end, placeholder) of every value in ``text``, longest first where two overlap."""
+    def find(self, text: str, note: bool = True) -> list[tuple[int, int, str]]:
+        """(start, end, placeholder) of every value in ``text``. Where two overlap, the one that
+        starts first (the longer, if they start together) takes in the other, so no part of
+        either is left. ``note``: remember which values were found (``unfound``)."""
         if not text or not self.rules:
             return []
-        low = text.casefold()
+        low = patterns.fold(text)
         digits = re.sub(r"\D", "", text)
-        found = []
-        for rx, ph, pre, caps in self.rules:
-            if pre not in (digits if pre.isdigit() else low):
+        hits = []
+        for rule in self.rules:
+            if rule.word not in (digits if rule.word.isdigit() else low):
                 continue
-            for m in rx.finditer(text):
-                if caps and not m.group(0)[:1].isupper():
+            for m in rule.regex.finditer(text):
+                if rule.accepts is not None and not rule.accepts(m.group(0)):
                     continue
-                found.append((m.start(), m.end(), ph))
-        found.sort(key=lambda t: (t[0], -(t[1] - t[0])))
+                hits.append((m.start(), m.end(), rule.placeholder))
+                rule.found = rule.found or note
+        hits.sort(key=lambda t: (t[0], -(t[1] - t[0])))
         out: list[tuple[int, int, str]] = []
-        for a, b, ph in found:
+        for a, b, ph in hits:
             if out and a < out[-1][1]:
+                a0, b0, ph0 = out[-1]
+                out[-1] = (a0, max(b0, b), ph0)
                 continue
             out.append((a, b, ph))
         return out
+
+    def unfound(self) -> int:
+        """How many values of the document's own text have been found nowhere so far."""
+        return sum(1 for r in self.rules if r.must and not r.found)
 
     def find_raw(self, raw: str) -> list[tuple[int, int, str]]:
         """``find`` on a document's own text: normalized for matching, positions mapped back."""
@@ -243,12 +328,94 @@ class Matcher:
 
     def residue(self, text: str) -> int:
         """How many values can still be found in extracted text (placeholders blanked)."""
-        return len(self.find(_PLACEHOLDER.sub(lambda m: " " * len(m.group(0)), text)))
+        return len(self.find(_PLACEHOLDER.sub(lambda m: " " * len(m.group(0)), text), note=False))
 
 
-def matcher_for(analysis, ordinary: set[str] = frozenset()) -> Matcher:
-    return Matcher([(analysis.text[s.start:s.end], s.placeholder, s.category) for s in analysis.spans
-                    if s.placeholder], ordinary)
+# Files attached to a PDF are read after its pages, from this line on. A copy leaves them out.
+_ATTACHED = re.compile(r"^--- attached file \d+ ---[ \t]*$", re.M)
+_BLANKED = "WITHHELD-PAGE"      # Span.category of a page blanked whole (pipeline._withhold_pages)
+
+
+def _own_text(analysis, kind: str) -> int:
+    """Where the text of the document itself ends: before the files attached to a PDF."""
+    m = _ATTACHED.search(analysis.text) if kind == "pdf" else None
+    return m.start() if m else len(analysis.text)
+
+
+def matcher_for(analysis, ordinary: set[str] = frozenset(), known=(), kind: str = "") -> Matcher:
+    """A matcher for every value the text output of one file redacts, as it stands there."""
+    text, own = analysis.text, _own_text(analysis, kind)
+    values = []
+    for s in analysis.spans:
+        if not s.placeholder or s.category == _BLANKED:
+            continue
+        value = text[s.start:s.end]
+        # Glued to a word ("1234NFAKERST12B", with 12B another value): only there is it looked
+        # for inside one.
+        before = re.search(r"[^\W_]*\Z", text[max(0, s.start - _GLUE):s.start]).group(0) if value[:1].isalnum() else ""
+        after = re.match(r"[^\W_]*", text[s.end:s.end + _GLUE]).group(0) if value[-1:].isalnum() else ""
+        values.append(Value(value, s.placeholder, s.category, before, after, must=s.start < own))
+    return Matcher(values, ordinary, known)
+
+
+def blanked_pages(analysis, kind: str, pages: int) -> dict[int, str]:
+    """Page index -> placeholder, for each page the run blanked whole (an identity document, a
+    page a names.txt PAGES line names). An image is one page (0). ``pages``: how many a PDF has."""
+    spans = [s for s in analysis.spans if s.category == _BLANKED and s.start < _own_text(analysis, kind)]
+    if not spans:
+        return {}
+    if kind == "image":
+        return {0: spans[0].placeholder}
+    from redact_local.pipeline import _PAGE_MARK
+
+    marks = [m for m in _PAGE_MARK.finditer(analysis.text) if m.start() < _own_text(analysis, kind)]
+    if kind != "pdf" or [int(m.group(1)) for m in marks] != list(range(1, pages + 1)):
+        # A Word file has no pages to leave out; and where the document's own text has a line
+        # like a page marker, the pages can't be told apart.
+        raise NotMade("Part of it is blanked whole in the text output, and which part of the original that is "
+                      "can't be told for certain.")
+    return {sum(1 for m in marks if m.start() < s.start) - 1: s.placeholder for s in spans}
+
+
+def unread_text(path: Path, extracted) -> str:
+    """What a copy searches but extraction doesn't read, so the text output says nothing about
+    it: a Word file's field codes and link targets, and the text layer of PDF pages that were
+    read by OCR. A known value in it is one the copy must take out (``pipeline._known_for_copy``)."""
+    kind = FORMATS.get(path.suffix.lower())
+    out: list[str] = []
+    if kind == "docx":
+        import zipfile
+
+        from lxml import etree
+
+        from redact_local.docxml import w
+
+        with zipfile.ZipFile(path) as z:
+            for name in z.namelist():
+                low = name.lower()
+                if not low.startswith("word/") or not low.endswith((".xml", ".rels")):
+                    continue
+                data = z.read(name)
+                if low.endswith(".xml") and b"instrText" not in data and b"fldSimple" not in data:
+                    continue
+                if low.endswith(".rels") and b"External" not in data:
+                    continue
+                for el in etree.fromstring(data, etree.XMLParser(resolve_entities=False, huge_tree=True)).iter():
+                    if el.tag == w("instrText"):
+                        out.append(el.text or "")
+                    elif el.tag == w("fldSimple"):
+                        out.append(el.get(w("instr")) or "")
+                    elif el.get("TargetMode") == "External":
+                        out.append(unquote(el.get("Target") or ""))
+    elif kind == "pdf":
+        ocrd = sorted({r.page for r in getattr(extracted, "regions", None) or [] if r.kind == "pdf-page"})
+        if ocrd:
+            import pymupdf
+
+            flags = pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_PRESERVE_LIGATURES
+            with pymupdf.open(path) as doc:
+                out = [_page_chars(doc[i], flags)[0] for i in ocrd if i < doc.page_count]
+    return normalize_with_map("\n".join(out))[0]
 
 
 # ── Drawing on pictures ────────────────────────────────────────────────────
@@ -368,7 +535,7 @@ def _rel_kind(reltype: str) -> str:
     return reltype.rsplit("/", 1)[-1]
 
 
-def _docx_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResult, trust: Trust) -> None:
+def _docx_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResult, trust: Trust, blanked) -> None:
     import docx
     from docx.opc.packuri import PackURI
 
@@ -386,15 +553,27 @@ def _docx_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResu
             if _rel_kind(rel.reltype) in ("oleObject", "package", "chart", "diagramData", "control", "aFChunk"):
                 raise NotMade("It contains an embedded object (an OLE object, chart, diagram, control or "
                               "embedded file), which can't be redacted.")
+    # In the order extraction reads them, then any it doesn't.
+    headers, footers, notes = dx.stories(d)
+    read = [*headers, d.part, *footers, *(part for _label, part in notes)]
     stories = [p for p in parts if dx.is_story(p.content_type)]
+    stories = [p for p in read if p in stories] + [p for p in stories if p not in read]
     authors: dict[str, int] = {}
+    paragraphs: list = []
     for part in stories:
         root = docx_root(part)
         dx.accept_revisions(root)
         for el in list(root.iter(dx.w("dataBinding"))):   # else Word refills the control from customXml
             el.getparent().remove(el)
-        for p in list(root.iter(dx.P)):
-            result.replaced += _redact_paragraph(p, matcher)
+        # The Fallback copy of a drawing repeats its text boxes: extraction skips it, so it
+        # can't stand between two paragraphs. Searched on its own.
+        fallback = {p for el in root.iter(dx.FALLBACK) for p in el.iter(dx.P)}
+        paragraphs += [p for p in root.iter(dx.P) if p not in fallback]
+        result.replaced += _redact_paragraphs([p for p in root.iter(dx.P) if p in fallback], matcher)
+    # All at once: a value can run over paragraphs, table cells, and from one part into the next.
+    result.replaced += _redact_paragraphs(paragraphs, matcher)
+    for part in stories:
+        root = docx_root(part)
         for el in root.iter(dx.w("instrText")):
             el.text, n = _replace(el.text or "", matcher)
             result.replaced += n
@@ -453,13 +632,19 @@ def _replace(text: str, matcher: Matcher) -> tuple[str, int]:
 _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 
 
-def _redact_paragraph(p, matcher: Matcher) -> int:
-    """Replace values in one paragraph. A value split across runs goes, as its placeholder,
-    into the run it starts in (keeping that run's formatting); its other characters are
-    taken out of the runs after."""
+def _redact_paragraphs(paragraphs, matcher: Matcher) -> int:
+    """Replace values in a list of paragraphs, read as lines of one text. A value split across
+    runs or paragraphs goes, as its placeholder, into the run it starts in (keeping that run's
+    formatting); its other characters are taken out of the runs after. Blank paragraphs are
+    passed over: extraction leaves them out of some parts and keeps them in others, and a
+    value's pattern allows for fewer of them than the text had, not for more."""
     from redact_local.docxml import paragraph_pieces
 
-    pieces = paragraph_pieces(p)
+    pieces: list[tuple[str, object]] = []
+    for p in paragraphs:
+        own = paragraph_pieces(p)
+        if any(t.strip() for t, _el in own):
+            pieces += [("\n", None), *own] if pieces else own
     raw = "".join(t for t, _el in pieces)
     hits = matcher.find_raw(raw)
     if not hits:
@@ -599,7 +784,7 @@ def _scrub_docx_properties(d, pkg, parts) -> int:
 
 # ── PDF ────────────────────────────────────────────────────────────────────
 
-def _pdf_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResult, trust: Trust) -> None:
+def _pdf_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResult, trust: Trust, blanked) -> None:
     import pymupdf
     from PIL import Image
 
@@ -625,8 +810,13 @@ def _pdf_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResul
         for r in regions:
             if r.kind == "pdf-image":
                 pictures.setdefault(r.page, []).append(r)
-        flat: dict[int, tuple[bytes, object]] = {}
+        flat: dict[int, tuple[bytes | None, object]] = {}    # None: a page left out
+        blank = blanked(doc.page_count)
         for i, page in enumerate(doc):
+            if i in blank:
+                flat[i] = (None, pymupdf.Rect(page.rect))
+                result.replaced += 1
+                continue
             text = page.get_text("text", flags=flags) or ""
             if len(text.strip()) < MIN_TEXT_CHARS or i in scanned:
                 # A scanned page, or one extraction read as one (a split text layer over a
@@ -697,7 +887,12 @@ def _pdf_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResul
                 if i in flat:
                     png, rect = flat[i]
                     new = out.new_page(width=rect.width, height=rect.height)
-                    new.insert_image(new.rect, stream=png)
+                    if png is None:
+                        note = f"[{blank[i]}] This page is left out of the redacted copy."
+                        size = min(11.0, _fit(pymupdf.Rect(0, 0, rect.width * 0.8, rect.height * 0.8), note))
+                        new.insert_text((rect.width * 0.1, rect.height * 0.1 + size), note, fontsize=size)
+                    else:
+                        new.insert_image(new.rect, stream=png)
                 else:
                     out.insert_pdf(doc, from_page=i, to_page=i, links=0, annots=0, widgets=0)
             # Annotations, links and form fields are not read by a run, so none are kept.
@@ -712,12 +907,13 @@ def _pdf_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResul
 
 def _page_chars(page, flags) -> tuple[str, list]:
     """The page's text as one string (lines joined by newlines), and each character's box
-    with its line number (None for the joins). Words spelled out one letter at a time read
-    as words, as extraction reads them (extract.layer_chars)."""
+    with its line number (None for the joins and for spaces, which need no box). Words spelled
+    out one letter at a time read as words, as extraction reads them (extract.layer_chars)."""
     from redact_local.extract import layer_chars
 
     chars, _changed = layer_chars(page, flags)
-    return "".join(ch.c for ch in chars), [None if ch.bbox is None else (ch.line, ch.bbox) for ch in chars]
+    return "".join(ch.c for ch in chars), [
+        None if ch.bbox is None or ch.c.isspace() else (ch.line, ch.bbox) for ch in chars]
 
 
 def _layer_hits(page, matcher: Matcher, flags, size: tuple[int, int]) -> list:
@@ -766,7 +962,7 @@ def _fit(box, label: str) -> float:
 
 # ── Images ─────────────────────────────────────────────────────────────────
 
-def _image_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResult, trust: Trust) -> None:
+def _image_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyResult, trust: Trust, blanked) -> None:
     from PIL import Image, ImageSequence, UnidentifiedImageError
 
     from redact_local.extract import MAX_FRAMES
@@ -780,9 +976,17 @@ def _image_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyRes
         result.metadata += len(image_metadata(img))
         by_frame = {r.page: r for r in regions if r.kind == "image"}
         frames = []
+        blank = blanked(1)
         for idx, frame in enumerate(ImageSequence.Iterator(img)):
             if idx >= MAX_FRAMES:
                 break      # not read by OCR, so not checked: left out of the copy
+            if blank:              # blanked whole in the text output: one black box
+                f = Image.new("RGB", frame.size)
+                result.boxes += draw_boxes(f, [([(0, 0, f.width, f.height)], blank[0])])
+                result.pictures += 1
+                result.pictures_boxed += 1
+                frames.append(f)
+                continue
             f = frame.copy()
             if f.mode not in ("RGB", "RGBA", "L"):
                 f = f.convert("RGBA" if "A" in f.getbands() or "transparency" in f.info else "RGB")
@@ -800,9 +1004,12 @@ def _image_copy(src: Path, dst: Path, matcher: Matcher, regions, result: CopyRes
 # ── Entry point ────────────────────────────────────────────────────────────
 
 def make_copy(src: Path, dst: Path, extracted, analysis, ordinary: set[str] = frozenset(),
-              trust: Trust | None = None, read_back=None) -> CopyResult:
+              trust: Trust | None = None, read_back=None, known=()) -> CopyResult:
     """Write a redacted copy of ``src`` to ``dst``, read it back, and withhold it if a
-    redacted value can still be found in it.
+    redacted value can still be found in it, or was found nowhere while it was made.
+
+    ``known``: the values the matter knows (``check.Known``) that this file's text output
+    doesn't show: taken out of the copy, and looked for in it, like the file's own.
 
     ``read_back``: what reads the copy back (a path in, what ``extract`` returns out). A run
     passes one that caches the reading, so ``check`` doesn't OCR the same copy again."""
@@ -813,11 +1020,17 @@ def make_copy(src: Path, dst: Path, extracted, analysis, ordinary: set[str] = fr
     result = CopyResult(path=dst)
     if kind is None:
         return CopyResult(None, "not made", "No copy for this file type.")
-    matcher = matcher_for(analysis, ordinary)
+    matcher = matcher_for(analysis, ordinary, known, kind)
     regions = getattr(extracted, "regions", []) or []
+
+    def blanked(pages: int) -> dict[int, str]:
+        return blanked_pages(analysis, kind, pages)
+
     try:
+        if kind == "docx":
+            blanked(0)      # a Word file with a part blanked whole gets no copy
         {"docx": _docx_copy, "pdf": _pdf_copy, "image": _image_copy}[kind](src, dst, matcher, regions, result,
-                                                                           trust or Trust())
+                                                                           trust or Trust(), blanked)
     except Withheld as exc:
         _remove(dst)
         return CopyResult(None, "withheld", str(exc), withheld_kind=exc.kind)
@@ -838,12 +1051,17 @@ def make_copy(src: Path, dst: Path, extracted, analysis, ordinary: set[str] = fr
         _remove(dst)
         return CopyResult(None, "withheld", "The copy could not be read back to check it (details in run.log).",
                           withheld_kind="readable")
-    result.residue = matcher.residue(back.text)
+    readable, unfound = matcher.residue(back.text), matcher.unfound()
+    result.residue = readable + unfound
     if result.residue:
         _remove(dst)
         result.path, result.status, result.withheld_kind = None, "withheld", "readable"
-        result.reason = (f"{result.residue} redacted value(s) could still be read in the copy (a picture or scanned "
-                         "page where the boxes missed). The text output is unaffected.")
+        result.reason = " ".join([
+            *([f"{readable} redacted value(s) could still be read in the copy (a picture or scanned page where the "
+               "boxes missed)."] if readable else []),
+            *([f"{unfound} value(s) the text output redacts could not be found in the original to take out of the "
+               "copy, so it may still show them."] if unfound else []),
+            "The text output is unaffected."])
     return result
 
 

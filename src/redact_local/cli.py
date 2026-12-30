@@ -322,7 +322,7 @@ def cmd_run(args) -> int:
             print(f"  Withheld (no copy kept; the text output is unaffected; the review sheet's Files table names "
                   f"them): {cp['withheld_low_confidence']} for low OCR confidence, {cp['withheld_unread_ink']} for ink "
                   f"OCR didn't read (handwriting, signatures, photos), {cp['withheld_readable']} where a redacted "
-                  "value could still be read")
+                  "value could still be read, or was found nowhere in the original")
         if cp["written"] or cp["withheld"]:
             print(f"  Copies folder (private, leaves the matter only through publish): "
                   f"{result.private / 'copies'}")

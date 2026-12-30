@@ -1586,16 +1586,7 @@ def _docx(src: Path | bytes) -> Extracted:
     out: list[str] = []
     seen_boxes: set[int] = set()
 
-    def stories(reltype: str) -> list:
-        found = {}
-        for rel in d.part.rels.values():
-            if rel.reltype == reltype and not rel.is_external:
-                found.setdefault(str(rel.target_part.partname), rel.target_part)
-        return [found[k] for k in sorted(found)]
-
-    headers, footers = stories(RT.HEADER), stories(RT.FOOTER)
-    notes = [(label, part) for label, reltype in (("footnotes", RT.FOOTNOTES), ("endnotes", RT.ENDNOTES),
-                                                  ("comments", RT.COMMENTS)) for part in stories(reltype)]
+    headers, footers, notes = dx.stories(d)
     every = [d.part, *headers, *footers, *(part for _l, part in notes)]
     roots = {id(part): docx_root(part) for part in every}
     for root in roots.values():
