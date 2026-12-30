@@ -483,6 +483,13 @@ Street addresses also match with a lowercase street type ("1234 N Example lane")
 capitalized street name, and run together with capitalized street words
 ("1234NExampleDr", "Home1234ExampleLn"), which `check` reports as an identifier shape too.
 
+An address can wrap onto a second line, but it doesn't take in the lines above it. A page
+number, the year of a letter's date, or the ZIP that ends the entry above in a list of
+addresses stays in the output, so a footer has one placeholder on every page. A recipient's
+name between the date and the street is redacted as a person whether or not the model finds
+it. Any other number above an address (a unit, an account, part of a phone number) is
+redacted with the address, as is a number whose address doesn't stand on lines of its own.
+
 Email addresses are also matched in two damaged forms:
 
 - written with spaces they don't have ("jane @ example. com"), as a mail client's preview
@@ -931,6 +938,13 @@ the other way: if two people share a spelling ("Robert"), you leave one in, and 
 redaction is lost for another reason (their line was deleted), the place where the second
 name shows again reads as the value you left in, and that file stays cleared.
 
+A page number, a year or a ZIP above an address doesn't re-open a file either. Earlier
+versions redacted it as part of the address; the next run shows it again, keeps the file
+cleared, and says how many files that is
+(`Addresses keep to their own lines now: 8 cleared files show a page number ...`), until
+you clear again. Those addresses get new placeholders. The key keeps the old ones, so a
+draft written against the earlier output still restores.
+
 **What you see afterwards.** `check` and `run` print where the files stand, and the check
 lists only what you haven't seen:
 
@@ -1339,7 +1353,7 @@ wide gaps), searchable scans and split text layers read once, text layers that c
 picture OCR'd, a split layer found, a picture's name blacked out in the copy, an exhibit of a
 turned scan, read as shown), files attached to PDFs (portfolios, paperclips, nesting, unreadable attachments),
 EML and DOCX, restore round trips (text and DOCX) and
-court copies, check / where / adopt, the run's own check writing its findings into names.txt, the graded check (one case per noise shape, focused and full review), cleared files (what stays cleared, what re-opens, what a check then hides and shows, `clear`, `status`, the list Claude may read), the OCR cache, its fingerprint and the copies' read-back cache, reruns (the model's cache, kept outputs and copies, call counts showing only what changed is done again, the same matter run with and without the caches and compared, a run on one file checking the matter), the review sheet's possible misses in a focused and a full review, ID-card and listed pages blanked whole, exhibits (text-layer PDF, scanned PDF, image), redacted
+court copies, check / where / adopt, the run's own check writing its findings into names.txt, the graded check (one case per noise shape, focused and full review), addresses kept to their own lines (page footers, letters, lists of addresses, an earlier run's key), cleared files (what stays cleared, what re-opens, what a check then hides and shows, `clear`, `status`, the list Claude may read), the OCR cache, its fingerprint and the copies' read-back cache, reruns (the model's cache, kept outputs and copies, call counts showing only what changed is done again, the same matter run with and without the caches and compared, a run on one file checking the matter), the review sheet's possible misses in a focused and a full review, ID-card and listed pages blanked whole, exhibits (text-layer PDF, scanned PDF, image), redacted
 copies (a Word file with the name split across runs and in the header, footer, footnote,
 comment, text box, tracked changes, a picture and the properties; a PDF with a text page, a
 screenshot, a scanned page, metadata, XMP, a bookmark and a link; an image), check reading

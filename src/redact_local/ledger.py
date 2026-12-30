@@ -18,6 +18,8 @@ source file the run wrote an output for:
     left_in         merged intervals that show a value on purpose: a value whose names.txt
                     line is commented out (opt-in), a keep-list term, a "=> KEEP" line
     name_left_in    the same for each name part
+    above_address   merged intervals of the page numbers, years and ZIPs right above an address
+                    (patterns.numbers_above_addresses)
     decision        a hash of the text and of every redaction's place and placeholder
     output, output_sha256, copy_sha256     the files the run wrote for it
     copy, copy_basis    the copy's result (status, a fixed-wording reason, counts) and a hash of
@@ -45,9 +47,10 @@ and status, by comparing its ledger record with the manifest, and re-opens when:
 More redaction never re-opens a file. Nor does a place that shows again only because the
 user decided to leave that value in: a place that lies inside the manifest's ``left_in``
 intervals is not counted as "less redacted". The run reports how many cleared files now show
-such values. Anything else that comes back into view (a names.txt line deleted, a commented
-"VALUE:" line, a PAGES line removed, another profile) re-opens the file: where the test
-can't tell, it re-opens.
+such values. The same goes for a place inside ``above_address``: earlier versions took a page
+number, a year or a ZIP above an address into it, and the next run shows that number again.
+Anything else that comes back into view (a names.txt line deleted, a commented "VALUE:" line, a
+PAGES line removed, another profile) re-opens the file: where the test can't tell, it re-opens.
 
 How exact that is. ``left_in`` is found by value, not by person (``pipeline._left_in_intervals``):
 every place the text holds a spelling the key has for a placeholder the run left in, every
@@ -225,7 +228,8 @@ def _manifest(private: Path) -> dict:
 def state_of(entry: dict | None, now: dict | None) -> tuple[str, bool]:
     """(state, shows left-in values) of one source file: its ledger record against what the
     last run recorded for it. The second is True for a cleared file where a place redacted
-    when it was cleared shows again, every such place inside a value left in on purpose."""
+    when it was cleared shows again inside a value left in on purpose. Every such place lies
+    in one, or is a number above an address (``shows_numbers``): any other re-opens the file."""
     if entry is None:
         return NEW, False
     if not now or not now.get("sha256") or not now.get("text_sha256"):
@@ -240,15 +244,23 @@ def state_of(entry: dict | None, now: dict | None) -> tuple[str, bool]:
         left = [now.get("left_in", []), *now.get("name_left_in", [])]
         if len(was) != len(is_) or len(left) != len(is_):
             return READ, False
+        above = [now.get("above_address", []), *([] for _ in is_[1:])]      # a file name is one line
         shows = False
-        for before, after, on_purpose in zip(was, is_, left):
+        for before, after, on_purpose, numbers in zip(was, is_, left, above):
             back = subtract(before, after)           # redacted then, in view now
-            if subtract(back, on_purpose):
+            rest = subtract(back, on_purpose)
+            if subtract(rest, numbers):
                 return LESS, False
-            shows = shows or bool(back)
+            shows = shows or rest != back
     except (KeyError, TypeError, ValueError):
         return READ, False
     return CLEARED, shows
+
+
+def shows_numbers(entry: dict, now: dict) -> bool:
+    """Whether a file ``state_of`` finds cleared shows a page number, a year or a ZIP above an
+    address that was redacted with the address when the file was cleared."""
+    return bool(subtract(subtract(entry["covered"], now["covered"]), now.get("left_in", [])))
 
 
 @dataclass
@@ -257,6 +269,7 @@ class View:
     outputs: dict[str, str] = field(default_factory=dict)     # source -> output path inside redacted\
     states: dict[str, str] = field(default_factory=dict)      # source -> cleared | new | one of REOPENED
     shows_left: set[str] = field(default_factory=set)         # cleared, and now showing values left in on purpose
+    shows_numbers: set[str] = field(default_factory=set)      # cleared, and now showing a number above an address
     seen: dict[str, frozenset[str]] = field(default_factory=dict)   # cleared source -> finding keys seen
     by_file: dict[str, str] = field(default_factory=dict)     # output or copy path, as check names it -> source
     records: dict[str, dict] = field(default_factory=dict)    # source -> the manifest's record
@@ -279,7 +292,8 @@ class View:
             "reopened": sum(states.count(s) for s in REOPENED),
             "changed_on_disk": states.count(CHANGED), "less_redacted": states.count(LESS),
             "read_differently": states.count(READ),
-            "showing_left_in": len(self.shows_left), "ledger_unreadable": self.ledger.unreadable,
+            "showing_left_in": len(self.shows_left), "showing_numbers": len(self.shows_numbers),
+            "ledger_unreadable": self.ledger.unreadable,
         }
 
 
@@ -303,6 +317,8 @@ def overview(private: Path, ledger: Ledger | None = None) -> View:
             view.seen[source] = frozenset(map(str, ledger.sources[source].get("seen", [])))
             if shows:
                 view.shows_left.add(source)
+            if shows_numbers(ledger.sources[source], view.records[source]):
+                view.shows_numbers.add(source)
     copies = manifest.get("copies")
     for source, rel in (copies.items() if isinstance(copies, dict) else ()):
         if source in view.outputs:
@@ -329,6 +345,12 @@ def notes(counts: dict) -> list[str]:
         out.append(f"Left in on purpose since they were cleared: {n} cleared {'file' if n == 1 else 'files'} now "
                    f"{'shows' if n == 1 else 'show'} a value you commented out in names.txt, marked KEEP or put on a "
                    f"keep list. {'It stays' if n == 1 else 'They stay'} cleared.")
+    n = counts.get("showing_numbers", 0)
+    if n:
+        out.append(f"Addresses keep to their own lines now: {n} cleared {'file' if n == 1 else 'files'} "
+                   f"{'shows' if n == 1 else 'show'} a page number, a year or a ZIP above an address that was redacted "
+                   f"with it before. {'It stays' if n == 1 else 'They stay'} cleared. This line goes once you clear "
+                   "again.")
     if counts.get("ledger_unreadable"):
         out.append("WARNING: the record of cleared files (_redact\\cleared.json) could not be read, so no file "
                    "counts as cleared. Restore it from a backup, or delete it and clear the files again.")
@@ -410,7 +432,8 @@ def write_public(private: Path, out_dir: Path, findings: list[dict] | None, view
         "cleared": listed,
         "waiting": waiting,
         "files": {"total": c["total"], "cleared": c["cleared"], "new": c["new"], "reopened": c["reopened"],
-                  "cleared_showing_values_left_in_on_purpose": c["showing_left_in"]},
+                  "cleared_showing_values_left_in_on_purpose": c["showing_left_in"],
+                  "cleared_showing_numbers_above_addresses": c["showing_numbers"]},
     }
     (out_dir / PUBLIC).write_text(json.dumps(data, indent=1), encoding="utf-8")
     return data
@@ -555,7 +578,7 @@ def clear(path, target=None, as_is: bool = False) -> ClearResult:
     for source in in_scope:
         record = view.records.get(source)
         cleared = view.states[source] == CLEARED
-        if cleared and not fresh.get(source):
+        if cleared and not fresh.get(source) and source not in view.shows_numbers:
             continue                     # cleared, nothing new in it: its record stays as it is
         if not record or not record.get("sha256") or not record.get("text_sha256"):
             continue                     # the run recorded nothing to clear it on

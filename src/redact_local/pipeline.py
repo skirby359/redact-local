@@ -442,6 +442,35 @@ def _unguarded(rx: re.Pattern) -> tuple[re.Pattern, object] | None:
     return None
 
 
+def _one_line(value: str) -> str:
+    """A key value as names.txt lists it (``_found_values``)."""
+    return " ".join(re.sub(r"=>|[|#]", " ", value).split())
+
+
+def _stretched_addresses(registry: Registry) -> dict[str, str]:
+    """The key's addresses that hold more than the address: earlier versions took in a page
+    number, a year or a name from the lines above it (``patterns.address_start``). The
+    spelling on one line, as names.txt has it -> the address itself. Looked for as they
+    stand, they would put the old redaction back."""
+    out = {}
+    for ph, forms in registry.rows.items():
+        if registry.category.get(ph) == "ADDRESS":
+            for form in forms:
+                # The key doesn't hold what stood before the number: a state, if it was a ZIP.
+                for before in ("", "WA ") if "\n" in form else ():
+                    whole = before + form
+                    start = patterns.address_start(whole, len(before), len(whole))
+                    if start > len(before):
+                        out[_one_line(form)] = whole[start:]
+    return out
+
+
+def _has_placeholder(address: str, registry: Registry) -> bool:
+    from redact_local.detect import ident_for
+
+    return registry.known(ident_for("ADDRESS", address))
+
+
 def _redact_known_identifiers(results: list[FileResult], registry: Registry, names_file: names.NamesFile,
                               left_in: set[str]) -> int:
     """Redact every copy of an identifier this run redacts somewhere, as the same placeholder.
@@ -470,11 +499,15 @@ def _redact_known_identifiers(results: list[FileResult], registry: Registry, nam
            if s.placeholder and names.is_identifier(s.placeholder)}
     phs |= {ph for ph in names_file.identifier_forms if ph in registry.rows}
     matchers = []
+    stretched = _stretched_addresses(registry)
     for ph in sorted(phs - left_in):
         cat = registry.category.get(ph, "")
         if cat not in _SPREAD:
             continue
         forms = {*registry.rows.get(ph, {}), *names_file.identifier_forms.get(ph, [])}
+        if cat == "ADDRESS" and stretched:
+            own = {f: stretched.get(_one_line(f), f) for f in forms}
+            forms = {o for f, o in own.items() if o == f or not _has_placeholder(o, registry)}
         for form in sorted(forms, key=len, reverse=True):
             rx = _identifier_regex(form, cat)
             if rx is not None:
@@ -1097,6 +1130,9 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
 
         known = check.known_values(names_path, registry, check._Words(engine.english, engine.common, keep_terms,
                                                                       focused=True), leave)
+        stretched = _stretched_addresses(registry)
+        known = [k for k in known if k.category != "ADDRESS" or _one_line(k.value) not in stretched
+                 or not _has_placeholder(stretched[_one_line(k.value)], registry)]
     copy_known: dict[str, list] = {}         # source -> the known values its copy must not show
     old_sources = dict(sources)
     decisions: dict[str, str] = {}
@@ -1509,6 +1545,8 @@ def _source_record(fr: FileResult, decision: str, matchers: list[tuple[str, re.P
         "name_covered": [ledger.merge((s.start, s.end) for s in a.spans) for a in fr.name_analyses],
         "left_in": _left_in_intervals(fr.analysis, matchers),
         "name_left_in": [_left_in_intervals(a, matchers) for a in fr.name_analyses],
+        # Page numbers, years and ZIPs that an earlier version took into the address under them.
+        "above_address": ledger.merge(patterns.numbers_above_addresses(fr.analysis.text)),
         # The profile, the text and every redaction's place and placeholder: what a later run
         # compares to tell that it decided the same for this file.
         "decision": decision,

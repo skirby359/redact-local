@@ -94,13 +94,94 @@ _STATE = (r"(?:A[LKZR]|C[AOT]|D[EC]|FL|GA|HI|I[ADLN]|K[SY]|LA|M[EDAINSOT]|N[EVHJ
           r"|T[NX]|UT|V[TA]|W[AVIY]|PR|GU|VI|Wash(?:ington)?|WASH(?:INGTON)?)")
 ZIP4_RE = re.compile(rf"(?<![A-Za-z]){_STATE}\.?,?[ \t]*(?P<zip>\d{{5}}-\d{{4}})(?![\d-])")
 
+# What the line an address starts on looks like: a house number and a word with a letter in it.
+_HOUSE_AND_STREET = re.compile(r"\d{1,6}(?:-\d{1,4})?[A-Z]?[^\S\n]+\S*[A-Za-z]")
+_NUMBER_AND_SUFFIX = re.compile(rf"\d+[A-Z]?\s+{_SUFFIX}(?:\s+{_DIR})?{_UNIT}?")
+_PLAIN_NUMBER = re.compile(r"\d{1,4}")
+_ENDS_ITS_LINE = re.compile(r"\d+(?:-\d+)?[^\S\n]*(?:\n|\Z)")
+
+
+def _may_show(text: str, start: int) -> int:
+    """The end of the number at ``start`` if it is one that may show again above an address,
+    else 0: a page number, the year of a date, or the ZIP that ends the entry above in a list
+    of addresses (a ZIP+4 there is redacted by ZIP4_RE). It must end its line. Any other number
+    can be a unit, an account or part of a phone number, and a date in digits 14 or more years
+    back a date of birth without its label (as in ``dates_of_birth``)."""
+    import datetime
+
+    if not _ENDS_ITS_LINE.match(text, start):
+        return 0
+    line = text.rfind("\n", 0, start) + 1
+    end = text.find("\n", start)
+    m = _NUMBER_ABOVE.fullmatch(text, line, len(text) if end < 0 else end)
+    if m is None or m.start(m.lastgroup) != start:
+        return 0
+    if m.lastgroup == "short" and int(m.group("short")) <= datetime.date.today().year - 14:
+        return 0
+    return m.end(m.lastgroup)
+
+
+def address_start(text: str, start: int, end: int) -> int:
+    """Where the address in ``text[start:end]``, a match of ADDRESS_RE, starts.
+
+    An address can wrap ("1234 Fakewood\\nAve NE"), so the pattern crosses line breaks. It then
+    takes a number that only stood above the address (a page number, the year of a letter's
+    date) for its house number, and every line between for part of the street. The address
+    starts on the last line that holds a whole one by itself. Without such a line the match
+    stays as it is, and so does one whose number may not show (``_may_show``)."""
+    if not _may_show(text, start):
+        return start
+    for i in range(end - 1, start, -1):
+        if text[i - 1] != "\n" or not text[i].isdigit():
+            continue
+        m = ADDRESS_RE.match(text, i)
+        if m and m.end() >= end and _HOUSE_AND_STREET.match(text, i) and not _NUMBER_AND_SUFFIX.fullmatch(m.group(0)):
+            return i
+    return start
+
+
+def _above_addresses(text: str) -> Iterator[tuple[int, int, list[tuple[int, int]]]]:
+    """What ``address_start`` lets go of, per match: its start and end, and the lines in it
+    that hold more than a plain number."""
+    for m in ADDRESS_RE.finditer(text):
+        start = address_start(text, m.start(), m.end())
+        if start > m.start():
+            first = _may_show(text, m.start())      # after the number itself
+            lines = [(first + ln.start(), first + ln.start() + len(ln.group(0).rstrip()))
+                     for ln in re.finditer(r"\S[^\n]*", text[first:start])]
+            yield m.start(), start, [(a, b) for a, b in lines if not _PLAIN_NUMBER.fullmatch(text, a, b)]
+
+
+def lines_above_addresses(text: str) -> Iterator[tuple[int, int, str, str]]:
+    """The lines between such a number and the address, whole: the recipient's name in a
+    letter. A model misses many names that stand on their own like that, so they stay
+    redacted, as a person. Only the number shows again (``numbers_above_addresses``)."""
+    for _start, _end, lines in _above_addresses(text):
+        for a, b in lines:
+            yield a, b, "PERSON", "regex:line above an address"
+
+
+def numbers_above_addresses(text: str) -> list[tuple[int, int]]:
+    """The page numbers, years and ZIPs above an address that versions before this one took
+    into it, with the space round them, and the punctuation at the edges of the names between.
+    A cleared file that shows one again stays cleared (ledger.py)."""
+    out = []
+    for start, end, lines in _above_addresses(text):
+        for a, b in lines:
+            out.append((start, a))
+            out.extend((a + p.start(), a + p.end()) for p in re.finditer(r"[\W_]+", text[a:b]))
+            start = b
+        out.append((start, end))
+    return [(a, b) for a, b in out if b > a]
+
+
 def addresses(text: str) -> Iterator[tuple[int, int, str, str]]:
     for m in ADDRESS_RE.finditer(text):
         words = m.group(0).split()
         # "500 Superior Court" is a court, not an address.
         if len(words) >= 2 and words[-1].rstrip(".").lower() in {"court", "ct"} and words[-2].lower() in _COURT_WORDS:
             continue
-        yield m.start(), m.end(), "ADDRESS", "regex:street-address"
+        yield address_start(text, m.start(), m.end()), m.end(), "ADDRESS", "regex:street-address"
     for m in GLUED_ADDRESS_RE.finditer(text):
         yield m.start(), m.end(), "ADDRESS", "regex:street-address (run together)"
     for m in PO_BOX_RE.finditer(text):
@@ -121,6 +202,14 @@ _MONTH = (
 _DATE = (
     rf"(?:\d{{1,2}}[/.-]\d{{1,2}}[/.-]\d{{2,4}}|\d{{4}}-\d{{1,2}}-\d{{1,2}}"
     rf"|{_MONTH}\s+\d{{1,2}}(?:st|nd|rd|th)?,?\s+\d{{4}}|\d{{1,2}}\s+{_MONTH},?\s+\d{{4}})"
+)
+# A whole line above an address whose last number may show (_may_show): a page number alone on
+# its line or after "Page" or "2 of", the year that ends a date, the ZIP after a state.
+_NUMBER_ABOVE = re.compile(
+    r"\s*(?i:page|pg\.?|p\.)?\s*(?:\d+\s+(?i:of)\s+)?(?P<page>\d{1,4})\s*"
+    rf"|.*(?<![A-Za-z])(?i:{_MONTH})(?:\s+\d{{1,2}}(?:st|nd|rd|th)?)?,?\s+(?P<year>(?:19|20)\d\d)\s*"
+    r"|.*(?<!\d)\d{1,2}/\d{1,2}/(?P<short>(?:19|20)\d\d)\s*"
+    rf"|.*(?<![A-Za-z]){_STATE}\.?,?\s*(?P<zip>\d{{5}}(?:-\d{{4}})?)\s*"
 )
 DOB_RE = re.compile(
     rf"(?i)(?<![a-z])(?:d\.?\s?[o0]\.?\s?b\.?|date\s+of\s+birth|birth\s*date|birthday|born(?:\s+on)?)"
