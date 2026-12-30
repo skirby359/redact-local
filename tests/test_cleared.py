@@ -115,7 +115,7 @@ def test_the_manifest_records_each_source_without_values(tmp_path):
     assert set(manifest["sources"]) == set(manifest["outputs"]) == {"letter.txt", "note.txt", MEMO}
     rec = manifest["sources"]["letter.txt"]
     assert set(rec) == {"sha256", "text_sha256", "name_sha256", "covered", "name_covered", "left_in", "name_left_in",
-                        "decision", "output", "output_sha256", "copy_sha256", "copy", "copy_basis", "miss_keys"}
+                        "above_address", "decision", "output", "output_sha256", "copy_sha256", "copy", "copy_basis", "miss_keys"}
     assert rec["copy"] is None and rec["copy_basis"] == ""         # a .txt source has no copy
     text = FILES["letter.txt"]
     assert rec["sha256"] == ledger.file_hash(m / "letter.txt") and len(rec["text_sha256"]) == 64

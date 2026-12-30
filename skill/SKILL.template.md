@@ -192,7 +192,9 @@ same file is read differently ("read differently"), or when something that was r
 it when it was cleared no longer is ("less redacted"). More redaction never re-opens it,
 and neither does a value the user chose to leave in (a line they commented out in
 names.txt, `=> KEEP`, a keep-list term): the run prints how many cleared files now show
-such values, and you relay that line. `check` and `run` print
+such values, and you relay that line. Relay the line "Addresses keep to their own lines now"
+too: those files show a page number, a year or a ZIP that an earlier version redacted with
+the address under it, and the addresses have new placeholders. `check` and `run` print
 `Files: 58 cleared (not listed), 2 new, 1 reopened (1 changed on disk, 0 less redacted, 0
 read differently)`; relay it. Findings in a cleared file that were there when it was
 cleared are counted, not listed; `check <folder> --all` lists them too.

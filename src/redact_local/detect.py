@@ -84,7 +84,7 @@ POLICY_CATEGORIES = {"LOCATION", "ORG", "DATE", "NRP"}
 # What a citation shields is decided by _shields().
 SHIELDABLE = {"PERSON", "NAME", "ADDRESS", "TICKET", "DRIVER-LICENSE", "HANDLE", *POLICY_CATEGORIES}
 
-P_NAMES_STRUCT, P_STRUCT, P_NAMES, P_PERSON, P_POLICY = 100, 80, 70, 50, 10
+P_NAMES_STRUCT, P_STRUCT, P_NAMES, P_PERSON, P_ABOVE_ADDRESS, P_POLICY = 100, 80, 70, 50, 40, 10
 
 _NER_MAPPING = {
     "PERSON": "PERSON", "PER": "PERSON", "NORP": "NRP", "FAC": "LOCATION", "LOC": "LOCATION",
@@ -950,6 +950,10 @@ class Engine:
         for detector in patterns.ALL:
             for start, end, cat, name in detector(text):
                 candidates.append(Span(start, end, cat, name, ident_for(cat, text[start:end]), priority=P_STRUCT))
+
+        # Below the model's own names, which know better where a name ends: what they leave of the line goes too.
+        for start, end, cat, name in patterns.lines_above_addresses(text):
+            candidates.append(Span(start, end, cat, name, ident_for(cat, text[start:end]), priority=P_ABOVE_ADDRESS))
 
         # A display name in an email header ('From: "Example, Jane (J.)" <jane@x.com>'), whole:
         # the model often takes only one half of a "Last, First" name.

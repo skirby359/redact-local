@@ -13,7 +13,7 @@ import shutil
 import pytest
 from conftest import CONFIG, outputs, render_png, run
 
-from redact_local import check, copies, extract, pipeline
+from redact_local import check, copies, extract, patterns, pipeline
 from redact_local.detect import Analysis, Span
 
 FOOTER = "1234 N. Fakewood Blvd. Ste. 5-678"
@@ -80,8 +80,16 @@ def _letter(path, paragraphs, header: list[str] = (), footer: list[str] = ()):
 
 # ── One redaction that runs over lines ─────────────────────────────────────
 
+@pytest.fixture(params=["own lines", "stretched"])
+def stretched(request, monkeypatch) -> bool:
+    """Addresses as they are matched now, and as they were matched before they kept to their
+    own lines: a copy must cope with any redaction that runs over lines."""
+    if request.param == "stretched":
+        monkeypatch.setattr(patterns, "address_start", lambda text, start, end: start)
+    return request.param == "stretched"
 
-def test_pdf_footer_after_a_page_number_and_blank_lines(tmp_path):
+
+def test_pdf_footer_after_a_page_number_and_blank_lines(tmp_path, stretched):
     m = _matter(tmp_path, 1)
     (m / "note.txt").write_text(NOTE, encoding="utf-8")
     body = "This page talks about the lease and the notice that was sent."
@@ -96,7 +104,7 @@ def test_pdf_footer_after_a_page_number_and_blank_lines(tmp_path):
 
 
 @pytest.mark.parametrize("blanks", [0, 2, 4])
-def test_word_letterhead_from_the_year_to_the_street(tmp_path, blanks):
+def test_word_letterhead_from_the_year_to_the_street(tmp_path, blanks, stretched):
     """With no blank paragraphs or two, the copy was withheld; with four, it was kept with the
     name and the street in it."""
     m = _matter(tmp_path, 2)
@@ -107,11 +115,12 @@ def test_word_letterhead_from_the_year_to_the_street(tmp_path, blanks):
     assert result.summary["copies"]["written"] == 1 and result.summary["copies"]["withheld"] == 0
     text = _copy_text(m, "letter.docx")
     assert "Testwell" not in text and "Fakewood" not in text
-    assert "December 30, [ADDRESS-" in text and "Seattle, WA 98105" in text and "the lease ended" in text
+    assert ("December 30, [ADDRESS-" if stretched else "December 30, 2026") in text
+    assert "Seattle, WA 98105" in text and "the lease ended" in text
     _nothing_known_left(m)
 
 
-def test_word_values_that_run_from_one_part_into_the_next(tmp_path):
+def test_word_values_that_run_from_one_part_into_the_next(tmp_path, stretched):
     """The body ends with a number and the footer starts with the street; the header ends with
     one and the body starts with the street."""
     m = _matter(tmp_path, 3)
