@@ -545,6 +545,100 @@ def _value_lines(names_path: Path, registry: Registry) -> list[tuple[int, str, b
     return out
 
 
+@dataclass(frozen=True)
+class Known:
+    """A value the matter knows, a spelling the key holds or a form on a names.txt line, and how
+    to look for it."""
+    value: str
+    placeholder: str         # "" for a line whose value was never redacted
+    category: str
+    regex: re.Pattern
+    word: str                # patterns.longest_word: a folded text without it can't hold the value
+    capitals: str = ""       # "first": counts only where it starts with a capital ("Will" the person,
+    #                          not "will" the word); "each": where each of its words does; "": always
+
+    def accepts(self, match: str) -> bool:
+        if self.capitals == "first":
+            return _capitalized(match)
+        return not self.capitals or all(t[0].isupper() for t in re.findall(r"[^\W_]+", match))
+
+    def shown_in(self, text: str, folded: str) -> bool:
+        """Whether ``text`` holds the value. ``folded``: ``patterns.fold(text)``."""
+        return self.word in folded and any(self.accepts(m.group(0)) for m in self.regex.finditer(text))
+
+
+def _all_values(registry: Registry, lines, vlines) -> dict[str, tuple[str, str, str]]:
+    """Key spellings and names.txt aliases: casefolded value -> (value, placeholder, category)."""
+    values: dict[str, tuple[str, str, str]] = {}
+    # A line the local AI wrote as a person line before its finds became VALUE lines: the key still
+    # holds the single words a person line redacted, which are not to be looked for any more.
+    stale = {noted for _no, ph, _a, _f, noted in vlines if noted and noted != ph}
+    # A VALUE placeholder exists only through its line: commented out or gone, the value is left
+    # in on purpose (a "# VALUE:" line has no "=>" or note, so the opt-in state doesn't list it).
+    active_values = {ph for _no, ph, active, _f, _n in vlines if active and ph}
+    stale |= {ph for ph, cat in registry.category.items() if cat == "VALUE" and ph not in active_values}
+    for _no, ph, active, forms, _noted in vlines:
+        if active:
+            for v in forms:
+                values.setdefault(v.casefold(), (v, ph, "VALUE"))
+    for ph, spellings in key_spellings(registry).items():
+        if ph in stale:
+            continue
+        for v in spellings:
+            values.setdefault(v.strip().casefold(), (v.strip(), ph, registry.category.get(ph, "")))
+    for _no, ph, _active, aliases, role in lines:
+        if role.upper() == names.KEEP_ROLE or ph in stale:
+            continue
+        for a in aliases:
+            kind = names._classify(a).kind
+            cat = {"email": "EMAIL", "phone": "PHONE", "handle": "HANDLE"}.get(kind, "NAME")
+            if ph and names.is_identifier(ph):
+                cat = registry.category.get(ph, cat)      # "# 1HGCM... =>  # [VIN-1]" is a VIN, not a name
+            values.setdefault(a.casefold(), (a, ph, cat))
+    return values
+
+
+def _kept_lines(lines) -> set[str]:
+    return {ph for _no, ph, active, _a, role in lines if ph and active and role.upper() == names.KEEP_ROLE}
+
+
+def _to_look_for(values, words: _Words, left_in: set[str], keep_phs: set[str], focused: bool) -> tuple[list[Known], int]:
+    """The values to look for, of those ``_all_values`` gives, and how many are skipped: ordinary
+    words, keep-list terms and form labels. A value left in on purpose is neither."""
+    out, skipped = [], 0
+    for value, ph, cat in values.values():
+        if ph in left_in:
+            continue
+        tokens = re.findall(r"[^\W_]+", value)
+        if (ph in keep_phs or words.kept(value) or words.mostly_kept(value)
+                or (len(tokens) == 1 and cat not in _DIGIT_CATEGORIES and words.skip_word(tokens[0]))):
+            skipped += 1
+            continue
+        rx = _value_regex(value, cat)
+        if rx is None:
+            skipped += 1
+            continue
+        capitals = ""
+        if cat in {"PERSON", "NAME"} and len(tokens) == 1:
+            capitals = "first"       # "will" the word, not Will the person
+        elif focused and cat in {"PERSON", "NAME"} and all(words.skip_word(t) for t in tokens):
+            # Focused review: a person's "spelling" made only of ordinary words ("said hello",
+            # which an older run stored in the key when a name ran on into the sentence) counts
+            # only where each of its words has a capital.
+            capitals = "each"
+        out.append(Known(value, ph, cat, rx, patterns.longest_word(value, cat), capitals))
+    return out, skipped
+
+
+def known_values(names_path: Path, registry: Registry, words: _Words, left_in: set[str]) -> list[Known]:
+    """What ``check`` looks for as a known value, for the redacted copies: a copy is made with
+    the same list it is checked against. A phrase of ordinary words counts only with its
+    capitals, as in focused review, so that a copy doesn't lose ordinary phrases."""
+    lines = _names_lines(names_path, registry)
+    values = _all_values(registry, lines, _value_lines(names_path, registry))
+    return _to_look_for(values, words, left_in, _kept_lines(lines), focused=True)[0]
+
+
 class _Grader:
     """Focused review: grade a finding "eye" or "low", with the rule that decided.
 
@@ -709,76 +803,33 @@ def run_check(path, config=None, ok: list[str] | None = None, clear_ok: bool = F
         return f
 
     # 1. Known values: key spellings and names.txt aliases.
-    values: dict[str, tuple[str, str, str]] = {}      # casefold -> (value, placeholder, category)
     vlines = _value_lines(names_path, registry)
-    # A line the local AI wrote as a person line before its finds became VALUE lines: the key still
-    # holds the single words a person line redacted, which are not to be looked for any more.
-    stale = {noted for _no, ph, _a, _f, noted in vlines if noted and noted != ph}
-    # A VALUE placeholder exists only through its line: commented out or gone, the value is left
-    # in on purpose (a "# VALUE:" line has no "=>" or note, so the opt-in state doesn't list it).
-    active_values = {ph for _no, ph, active, _f, _n in vlines if active and ph}
-    stale |= {ph for ph, cat in registry.category.items() if cat == "VALUE" and ph not in active_values}
-    for _no, ph, active, forms, _noted in vlines:
-        if active:
-            for v in forms:
-                values.setdefault(v.casefold(), (v, ph, "VALUE"))
-    for ph, spellings in key_spellings(registry).items():
-        if ph in stale:
+    values = _all_values(registry, lines, vlines)
+    keep_phs = _kept_lines(lines)
+    for value, ph, cat in values.values():
+        if ph not in left_in:
             continue
-        for v in spellings:
-            values.setdefault(v.strip().casefold(), (v.strip(), ph, registry.category.get(ph, "")))
-    for _no, ph, _active, aliases, role in lines:
-        if role.upper() == names.KEEP_ROLE or ph in stale:
-            continue
-        for a in aliases:
-            kind = names._classify(a).kind
-            cat = {"email": "EMAIL", "phone": "PHONE", "handle": "HANDLE"}.get(kind, "NAME")
-            if ph and names.is_identifier(ph):
-                cat = registry.category.get(ph, cat)      # "# 1HGCM... =>  # [VIN-1]" is a VIN, not a name
-            values.setdefault(a.casefold(), (a, ph, cat))
-    skipped = 0
-    keep_phs = {ph for _no, ph, active, _a, role in lines if ph and active and role.upper() == names.KEEP_ROLE}
-    known_spans: dict[str, list[tuple[int, int]]] = defaultdict(list)
-    for value, ph, cat in sorted(values.values(), key=lambda v: v[1] not in left_in):   # left-in values first
-        if ph in left_in:
-            # Left in on purpose: remember where, so its words and shape aren't findings either.
-            rx = _value_regex(value, cat)
-            word = patterns.longest_word(value, cat)
-            for d in docs:
-                if rx is None or word not in d.folded:
-                    continue
-                for m in rx.finditer(d.masked):
-                    left_spans[d.rel].append(m.span())
-            continue
-        tokens = re.findall(r"[^\W_]+", value)
-        if (ph in keep_phs or words.kept(value) or words.mostly_kept(value)
-                or (len(tokens) == 1 and cat not in _DIGIT_CATEGORIES and words.skip_word(tokens[0]))):
-            skipped += 1
-            continue
+        # Left in on purpose: remember where, so its words and shape aren't findings either.
         rx = _value_regex(value, cat)
-        if rx is None:
-            skipped += 1
-            continue
-        # Focused review: a person's "spelling" made only of ordinary words ("said hello",
-        # which an older run stored in the key when a name ran on into the sentence) counts
-        # only where each of its words has a capital, as a one-word name does below.
-        phrase = (focused and cat in {"PERSON", "NAME"} and len(tokens) > 1
-                  and all(words.skip_word(t) for t in tokens))
-        # Most values are in few files. A file that doesn't hold the value's longest word (in
-        # any case) can't hold the value, and is skipped without running the pattern over it.
         word = patterns.longest_word(value, cat)
         for d in docs:
-            if word not in d.folded:
+            if rx is None or word not in d.folded:
                 continue
             for m in rx.finditer(d.masked):
-                if in_left(d.rel, *m.span()):
-                    continue      # part of a longer value that was left in
-                if cat in {"PERSON", "NAME"} and len(tokens) == 1 and not _capitalized(m.group(0)):
-                    continue      # "will" the word, not Will the person
-                if phrase and not all(t[0].isupper() for t in re.findall(r"[^\W_]+", m.group(0))):
-                    continue      # "said hello" the words
-                f = finding("known", (value.casefold(),), placeholder=ph, names_line=names_line(ph, value),
-                            category=cat, value=value)
+                left_spans[d.rel].append(m.span())
+    known_spans: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    look_for, skipped = _to_look_for(values, words, left_in, keep_phs, focused)
+    for k in look_for:
+        # Most values are in few files. A file that doesn't hold the value's longest word (in
+        # any case) can't hold the value, and is skipped without running the pattern over it.
+        for d in docs:
+            if k.word not in d.folded:
+                continue
+            for m in k.regex.finditer(d.masked):
+                if in_left(d.rel, *m.span()) or not k.accepts(m.group(0)):
+                    continue      # part of a longer value that was left in, or only the word
+                f = finding("known", (k.value.casefold(),), placeholder=k.placeholder,
+                            names_line=names_line(k.placeholder, k.value), category=k.category, value=k.value)
                 f.hits.append(d.hit(*m.span()))
                 known_spans[d.rel].append(m.span())
 

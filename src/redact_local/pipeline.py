@@ -1089,6 +1089,15 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
     ordinary = engine.english | engine.common
     trust = copies.Trust.from_profile(profile)
     copy_settings = _copy_settings(fingerprint, trust, ordinary) if make_copies else ""
+    # What check will look for in the copies (names.txt as this run leaves it), so that each
+    # copy is made without it.
+    known: list = []
+    if make_copies and profile.copies:
+        from redact_local import check
+
+        known = check.known_values(names_path, registry, check._Words(engine.english, engine.common, keep_terms,
+                                                                      focused=True), leave)
+    copy_known: dict[str, list] = {}         # source -> the known values its copy must not show
     old_sources = dict(sources)
     decisions: dict[str, str] = {}
     bases: dict[str, str] = {}               # source -> what its copy is made from, as a hash
@@ -1102,7 +1111,8 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
         kind = copies.FORMATS.get(fr.path.suffix.lower())
         wants_copy = make_copies and kind in profile.copies
         if wants_copy:
-            bases[fr.source] = _copy_basis(fr, decisions[fr.source], copy_settings)
+            copy_known[fr.source], held = _known_for_copy(fr, known)
+            bases[fr.source] = _copy_basis(fr, decisions[fr.source], copy_settings, held)
         rec = sources.get(fr.source)
         if (not use_cache or not isinstance(rec, dict) or not fr.sha256 or rec.get("sha256") != fr.sha256
                 or rec.get("decision") != decisions[fr.source] or fr.source not in manifest):
@@ -1223,7 +1233,8 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
                     (copies_dir / copy_rel).parent.mkdir(parents=True, exist_ok=True)
                     t0, read_before = time.perf_counter(), timing["copies_read_back"]
                     fr.copy = copies.make_copy(fr.path, copies_dir / copy_rel, fr.extracted, fr.analysis,
-                                               ordinary, trust, read_back=read_back)
+                                               ordinary, trust, read_back=read_back,
+                                               known=copy_known.get(fr.source, []))
                     timing["copies"] += time.perf_counter() - t0 - (timing["copies_read_back"] - read_before)
                     if fr.copy.status == "written":
                         copies_made[fr.source] = str(copy_rel)
@@ -1383,13 +1394,49 @@ def _copy_settings(fingerprint: str, trust, ordinary: set[str]) -> str:
     return h.hexdigest()
 
 
-def _copy_basis(fr: FileResult, decision: str, settings: str) -> str:
+def _known_for_copy(fr: FileResult, known: list) -> tuple[list, list]:
+    """(the known values this file's copy must not show, those of them the original holds).
+
+    A value the text output itself shows is left out: a case name inside a protected citation,
+    a miss ``check`` reports there. The copy says what the text says. The second list goes into
+    the copy's basis (``_copy_basis``), so a value added to names.txt remakes the copies of the
+    files that hold it and no others."""
+    if not known:
+        return [], []
+    text = fr.analysis.text
+    shown, pos = [], 0
+    for s in fr.analysis.spans:
+        shown.append(text[pos:s.start])
+        pos = max(pos, s.end)
+    shown = "    ".join([*shown, text[pos:]])      # wider than any gap a value is matched over
+    folded, shown_folded = patterns.fold(text), patterns.fold(shown)
+    try:
+        unread = copies.unread_text(fr.path, fr.extracted)
+    except Exception:
+        log.exception("could not look for link targets and hidden text in %s", fr.source)
+        unread = ""       # make_copy opens the file itself, and says so if it can't
+    unread_folded = patterns.fold(unread)
+    hide, held = [], []
+    for k in known:
+        # Most known values are in few files, and one whose longest word isn't in the text isn't.
+        in_text = k.word in folded
+        if in_text and k.shown_in(shown, shown_folded):
+            continue
+        hide.append(k)
+        if (in_text and k.shown_in(text, folded)) or (unread and k.shown_in(unread, unread_folded)):
+            held.append(k)
+    return hide, held
+
+
+def _copy_basis(fr: FileResult, decision: str, settings: str, held: list) -> str:
     """Everything ``copies.make_copy`` makes a file's copy from, as one hash: the original's
     bytes, the decisions (text, places, placeholders), each redaction's category (the copy's
-    matcher treats numbers by their digits) and the run's settings (``_copy_settings``). A
-    copy made from the same basis is the same copy, so a later run keeps it."""
+    matcher treats numbers by their digits), the known values it holds (``_known_for_copy``)
+    and the run's settings (``_copy_settings``). A copy made from the same basis is the same
+    copy, so a later run keeps it."""
     cats = ",".join(s.category for s in fr.analysis.spans)
-    return hashlib.sha256(f"{settings}\0{fr.sha256}\0{decision}\0{cats}".encode("utf-8")).hexdigest()[:32]
+    values = json.dumps(sorted([k.value, k.placeholder, k.category, k.capitals] for k in held))
+    return hashlib.sha256(f"{settings}\0{fr.sha256}\0{decision}\0{cats}\0{values}".encode("utf-8")).hexdigest()[:32]
 
 
 _COPY_COUNTS = ("replaced", "boxes", "pictures", "pictures_boxed", "metadata", "residue")
@@ -1510,7 +1557,8 @@ def _copies_summary(results: list[FileResult], made: bool) -> dict:
         "enabled": made,
         "written": len(written),
         # Why copies were withheld: OCR confidence too low on a scanned page or image, ink OCR
-        # didn't read (handwriting, a signature, a photo), or a value still readable after boxing.
+        # didn't read (handwriting, a signature, a photo), or a value still readable after boxing
+        # or found nowhere in the original.
         "withheld_low_confidence": reasons.get("low-confidence", 0),
         "withheld_unread_ink": reasons.get("unread-ink", 0),
         "withheld_readable": reasons.get("readable", 0),

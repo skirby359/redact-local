@@ -570,7 +570,8 @@ folder Claude reads holds text only; `publish` is the only way they leave the ma
 - **Word**: each value is replaced by its placeholder in the body, tables, every header and
   footer, footnotes, endnotes, comments, text boxes, content controls, field codes and
   `mailto:` links. A value split across runs ("**Quen**tin Example") goes into the run it starts
-  in, keeping that run's formatting. Tracked changes are accepted, so deleted text is gone.
+  in, keeping that run's formatting; so does one that runs over several paragraphs, as an
+  address block does. Tracked changes are accepted, so deleted text is gone.
   Pictures get black boxes, labelled with the placeholder, where OCR read a redacted value.
 - **PDF**: pages with a text layer get true redaction: the text under each box is removed,
   not covered, and picture pixels under it are blacked out. Each box is labelled with its
@@ -587,10 +588,27 @@ wherever it appears, so it can redact a little more than the text did: a first n
 is also a word ("Will") where the text kept the word, or a case name inside a citation in the
 `court-records` profile. Values you left in (opt-in) stay in.
 
+**The copy hides what the text hides.** One redaction in the text can cover a long stretch: a
+page number, blank lines and the address in the footer, or the year of a letter's date, the
+recipient's name and their street. The copy looks for each stretch as the text had it, blank
+lines included, and a Word file is searched as one text rather than paragraph by paragraph. It
+also takes out the values the matter knows (`key.csv` and `names.txt`, the same list `check`
+uses) wherever this file's text output doesn't show them, link targets and field codes
+included. Before `COPY_SCHEMA` 3 a copy could miss such a stretch, keep the name or address in
+it and still be counted as written; only `check` reported it, and only when the value was a
+known one. Run a matter again before you publish copies made before that.
+
+**A page blanked whole is left out.** Where the text output has `[WITHHELD-PAGE-ID]` (a
+driver's licence, an ID card) or `[WITHHELD-PAGE]` (a `PAGES` line), a PDF copy has a page that
+says so, and an image copy is one black box. Before `COPY_SCHEMA` 3 the copy could still show
+the page. If the page can't be told apart for certain (the document's own text has lines like
+`--- page 2 ---`), the file gets no copy.
+
 **Each copy is read back** (text layer and OCR, as a run reads an original) and searched for
 the values it should no longer hold. If one can still be read (a box that missed on a scanned
 page), the copy is **withheld**: not kept, counted, and named in the review sheet's Files
-table. Its text output is unaffected. A Word file with an embedded object (an OLE object,
+table. So is a copy in which a value the text redacts was found nowhere, since nobody can say
+what it still shows. The text output is unaffected. A Word file with an embedded object (an OLE object,
 chart or embedded file) gets no copy, since that can't be redacted.
 
 **A scanned page or an image must have been read well.** The boxes on a scanned PDF page or
@@ -835,8 +853,8 @@ A rerun does the slow work only for what changed, and prints what it did:
 - **Outputs and copies.** An unchanged file for which the run decides the same (the same
   text, the same redactions in the same places with the same placeholders) keeps its text
   output if the file on disk is byte for byte what the run would write, and keeps its
-  redacted copy if the copy would be made from the same things and still has the hash the
-  last run recorded. A kept copy is not made again and not read back again; its counts
+  redacted copy if the copy would be made from the same things (the known values the file
+  holds among them) and still has the hash the last run recorded. A kept copy is not made again and not read back again; its counts
   come from the manifest. A copy that was withheld for what the file shows (low OCR
   confidence, unread ink, a value still readable) is not tried again either while the
   file and the decisions are the same. Anything else is removed and written again, as

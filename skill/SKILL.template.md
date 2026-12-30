@@ -151,7 +151,8 @@ in the text, black boxes over what OCR read in pictures and scanned pages, metad
 cleared. `publish` is the only way they leave the matter. Relay the "Redacted copies",
 "Withheld" and "Metadata fields cleared" lines. Tell the user how many pictures the copies
 hold and that anything in them OCR didn't read is not redacted. A withheld copy wasn't
-kept, because a redacted value could still be read in it, OCR read a scanned page or image
+kept, because a redacted value could still be read in it or was found nowhere in the
+original, OCR read a scanned page or image
 with low confidence, or it had ink OCR didn't read (handwriting, a signature, a stamp); its
 `.txt` is fine. Work from the `.txt` in `redacted\`.
 

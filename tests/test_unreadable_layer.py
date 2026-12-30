@@ -129,7 +129,7 @@ def test_an_exhibit_of_it_masks_the_number(matter):
 
 
 def test_schema_7_reads_only_such_pdfs_again(tmp_path, monkeypatch):
-    assert extract.EXTRACT_SCHEMA == 7 and copies.COPY_SCHEMA == 2
+    assert extract.EXTRACT_SCHEMA == 7 and copies.COPY_SCHEMA == 3
     good, bad = typed_pdf(tmp_path / "good.pdf", broken=False), typed_pdf(tmp_path / "bad.pdf")
     note = tmp_path / "note.txt"
     note.write_text(f"{CLIENT} called about the truck.\n", encoding="utf-8")

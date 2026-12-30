@@ -41,6 +41,25 @@ def is_story(content_type: str) -> bool:
         content_type.endswith(_STORY_SUFFIXES)
 
 
+def stories(document) -> tuple[list, list, list[tuple[str, object]]]:
+    """(headers, footers, [(label, notes part)]) of a python-docx document. Its text is read in
+    this order: headers, body, footers, then the notes (footnotes, endnotes, comments). A copy
+    goes through the parts in the same order, since a value can run from the end of one into
+    the next ("... 2026" at the end of the body, a street address in the footer)."""
+    from docx.opc.constants import RELATIONSHIP_TYPE as RT
+
+    def of(reltype: str) -> list:
+        found = {}
+        for rel in document.part.rels.values():
+            if rel.reltype == reltype and not rel.is_external:
+                found.setdefault(str(rel.target_part.partname), rel.target_part)
+        return [found[k] for k in sorted(found)]
+
+    notes = [(label, part) for label, reltype in (("footnotes", RT.FOOTNOTES), ("endnotes", RT.ENDNOTES),
+                                                  ("comments", RT.COMMENTS)) for part in of(reltype)]
+    return of(RT.HEADER), of(RT.FOOTER), notes
+
+
 def iter_skip(el, want: set[str] | str, skip: set[str]):
     """Descendants of ``el`` (not ``el`` itself) whose tag is in ``want``, in document
     order, not entering subtrees whose tag is in ``skip``. A wanted element is not entered."""
