@@ -1128,8 +1128,11 @@ Jane Example | jexample0x@example.me | jexampleOx@example.me | jexampleox@exampl
 
 `restore <draft> --matter <folder>` swaps placeholders for the primary values in
 `key.csv` and writes `<draft> - restored.<ext>` next to the draft. Supports `.txt`, `.md`
-and `.docx` (formatting is kept unless a placeholder was split across Word runs, in which
-case that paragraph's runs are merged). Placeholders not in the key are left as they are.
+and `.docx`. In a Word draft it covers the body, every header and footer (first-page and
+even-page ones too), footnotes, endnotes, comments, tables, text boxes and content controls,
+and keeps the formatting; a placeholder split across Word runs takes the formatting it
+starts with. It doesn't restore text deleted with tracked changes, link addresses or the
+document properties. Placeholders not in the key are left as they are.
 If the draft is inside the output folder (`<matter>\redacted\`, or an older
 `<matter> - redacted\`), the restored copy goes to `<matter>\_redact\restored\` instead,
 so real names never land where Claude reads. `--matter` accepts the matter folder, its

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from conftest import CLIENT, CONFIG, LETTER, OTHER, assert_no_secrets, cli, make_portfolio, out_dir, outputs, render_png
+from conftest import CLIENT, CONFIG, LETTER, OTHER, assert_no_secrets, cli, make_portfolio, out_dir, outputs, render_png, run
 
 
 def _populate(matter, tmp_path):
@@ -49,6 +49,24 @@ def test_run_and_restore_print_counts_and_paths_only(matter, tmp_path):
     assert "WARNING: 1 placeholder not in the key is still in the text" in proc.stdout
     court = (tmp_path / "draft - court copy.txt").read_text(encoding="utf-8")
     assert CLIENT in court and "XXX-XX-6012" in court and "219-44-6012" not in court
+
+
+def test_court_copy_warns_about_a_placeholder_left_in_a_first_page_footer(matter, tmp_path):
+    import docx
+
+    (matter / "letter.txt").write_text(LETTER, encoding="utf-8")
+    run(matter)
+    d = docx.Document()
+    d.sections[0].different_first_page_header_footer = True
+    d.sections[0].first_page_footer.paragraphs[0].text = "[CLIENT] [NOPE-9]"
+    draft = tmp_path / "pleading.docx"
+    d.save(str(draft))
+    proc = cli("restore", str(draft), "--matter", str(matter), "--court", cwd=tmp_path)
+    console = proc.stdout + proc.stderr
+    assert proc.returncode == 0, console
+    assert_no_secrets(console)
+    assert "Restored 1 placeholder" in proc.stdout
+    assert "WARNING: 1 placeholder not in the key is still in the text" in proc.stdout
 
 
 def test_unreadable_attachment_makes_the_run_partial(matter, tmp_path):

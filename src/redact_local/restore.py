@@ -62,17 +62,24 @@ def find_key(matter: Path) -> Path:
     raise SafeError("No key.csv found for that matter. Run 'redact-local run' on the matter folder first.")
 
 
-def _swap(text: str, mapping: dict[str, str], stats: dict, count_unknown: bool = True) -> str:
+def _new_stats(ignore=()) -> dict:
+    return {"replaced": 0, "unknown": 0, "seen": set(), "hits": Counter(), "ignore": set(ignore)}
+
+
+def _count(ph: str, known: bool, stats: dict) -> None:
+    if known:
+        stats["replaced"] += 1
+        stats["seen"].add(ph)
+        stats["hits"][ph] += 1
+    elif ph not in stats["ignore"]:
+        stats["unknown"] += 1
+
+
+def _swap(text: str, mapping: dict[str, str], stats: dict) -> str:
     def repl(m: re.Match) -> str:
         ph = m.group(1)
-        if ph in mapping:
-            stats["replaced"] += 1
-            stats["seen"].add(ph)
-            stats["hits"][ph] += 1
-            return mapping[ph]
-        if count_unknown and ph not in stats["ignore"]:
-            stats["unknown"] += 1
-        return m.group(0)
+        _count(ph, ph in mapping, stats)
+        return mapping.get(ph, m.group(0))
 
     return PLACEHOLDER_RE.sub(repl, text)
 
@@ -86,60 +93,91 @@ def _output_path(draft: Path, key_path: Path, label: str = "restored") -> Path:
     return draft.with_name(name)
 
 
-def _runs(par) -> list:
-    """Every run in the paragraph, including those inside hyperlinks (par.runs skips them)."""
-    if not hasattr(par, "iter_inner_content"):
-        return list(par.runs)
-    out = []
-    for item in par.iter_inner_content():
-        out.extend(item.runs if hasattr(item, "runs") else [item])
-    return out
+def _set_text(el, text: str) -> None:
+    """Set a ``w:t``. Word shows a line break or tab only as an element of its own."""
+    from redact_local.docxml import T, w
+
+    parts = re.split(r"([\n\t])", text)
+    parent, at = el.getparent(), None
+    for k, part in enumerate(parts):
+        if k == 0:
+            node = el
+        else:
+            if not part:
+                continue
+            node = el.makeelement({"\n": w("br"), "\t": w("tab")}.get(part, T), {})
+            parent.insert(at + 1, node)
+        if node.tag == T:
+            node.text = part
+            node.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        at = parent.index(node)
 
 
-def _restore_paragraph(par, mapping, stats) -> None:
-    runs = _runs(par)
-    # Placeholders inside one run: replace in place, formatting kept.
-    for run in runs:
-        if "[" in run.text:
-            run.text = _swap(run.text, mapping, stats, count_unknown=False)
-    # A placeholder split across runs: rebuild the paragraph text in the first run.
-    text = "".join(run.text for run in runs)
-    if any(m.group(1) in mapping for m in PLACEHOLDER_RE.finditer(text)):
-        full = _swap(text, mapping, stats, count_unknown=False)
-        for i, run in enumerate(runs):
-            run.text = full if i == 0 else ""
-        text = full
-    stats["unknown"] += sum(1 for m in PLACEHOLDER_RE.finditer(text)
-                            if m.group(1) not in mapping and m.group(1) not in stats["ignore"])
+def _restore_paragraph(p, mapping, stats) -> None:
+    """Restore one paragraph. A placeholder split across runs goes, as its value, into the
+    run it starts in (keeping that run's formatting); the rest of it is taken out of the
+    runs after."""
+    from redact_local.docxml import SDT, paragraph_pieces, w
+
+    pieces = paragraph_pieces(p)
+    raw = "".join(text for text, _el in pieces)
+    owner = [el for text, el in pieces for _ch in text]
+    edits = []
+    for m in PLACEHOLDER_RE.finditer(raw):
+        # A character with no text element of its own (a non-breaking hyphen) can't be edited.
+        known = m.group(1) in mapping and None not in owner[m.start():m.end()]
+        _count(m.group(1), known, stats)
+        if known:
+            edits.append((m.start(), m.end(), mapping[m.group(1)]))
+    if not edits:
+        return
+    pos = 0
+    for text, el in pieces:
+        start, pos = pos, pos + len(text)
+        new, k = [], start
+        for a, b, value in edits:
+            if b <= start or a >= pos:
+                continue
+            new.append(raw[k:max(a, k)])
+            if a >= start:
+                new.append(value)
+            k = min(b, pos)
+        if k == start and not new:
+            continue
+        new.append(raw[k:pos])
+        for control in el.iterancestors(SDT):
+            # A control bound to the document's properties is refilled from them when Word
+            # opens the file, which would bring the placeholder back.
+            for binding in control.findall(f"{w('sdtPr')}/{{*}}dataBinding"):
+                binding.getparent().remove(binding)
+        _set_text(el, "".join(new))
 
 
 def _restore_docx(draft: Path, out: Path, mapping, stats) -> None:
+    """Every part that holds text: the body, headers and footers of every kind, footnotes,
+    endnotes and comments, with their tables, text boxes and content controls."""
     try:
         import docx
     except ImportError:
         raise SafeError("python-docx is not installed, so .docx drafts can't be restored.") from None
+    from redact_local.docxml import FALLBACK, P, is_story
+    from redact_local.extract import docx_root, store_root
+
     try:
         d = docx.Document(str(draft))
     except Exception:
         raise SafeError("The .docx draft could not be opened.") from None
 
-    def in_tables(tables):
-        for table in tables:
-            for row in table.rows:
-                for cell in row.cells:
-                    yield from cell.paragraphs
-                    yield from in_tables(cell.tables)
-
-    def paragraphs():
-        yield from d.paragraphs
-        yield from in_tables(d.tables)
-        for section in d.sections:
-            for part in (section.header, section.footer):
-                yield from part.paragraphs
-                yield from in_tables(part.tables)
-
-    for par in paragraphs():
-        _restore_paragraph(par, mapping, stats)
+    fallback_stats = _new_stats()
+    for part in d.part.package.iter_parts():
+        if not is_story(part.content_type):
+            continue
+        root = docx_root(part)
+        for p in list(root.iter(P)):
+            # Word keeps a second copy of a text box for old versions: restore it, count it once.
+            copy = next(p.iterancestors(FALLBACK), None) is not None
+            _restore_paragraph(p, mapping, fallback_stats if copy else stats)
+        store_root(part)
     d.save(str(out))
 
 
@@ -172,7 +210,7 @@ def restore(draft: str | Path, matter: str | Path, court: bool = False, config=N
         # "[REDACTED]" looks like a placeholder; it is the withheld text, not one we missed.
         ignore = {m.group(1) for m in PLACEHOLDER_RE.finditer(rules.withheld_text)}
     out = _output_path(draft, key_path, "court copy" if court else "restored")
-    stats = {"replaced": 0, "unknown": 0, "seen": set(), "hits": Counter(), "ignore": ignore}
+    stats = _new_stats(ignore)
     if ext == ".docx":
         _restore_docx(draft, out, mapping, stats)
     else:
