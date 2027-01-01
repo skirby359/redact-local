@@ -263,7 +263,16 @@ Lee Witness
 - names.txt wins over the keep list. In the `court-records` profile, a legal citation
   wins over names.txt: `State v. Example, 123 Wn.2d 456` stays as written because
   published case names are public record. The prose mentions are still redacted.
-- `restore` puts back the first alias on the line.
+- `restore` puts back the first alias on the line. **To correct a name, put the right
+  spelling first and keep the old one after a `|`**, then rerun and run `restore` again:
+  `Jane Example | Jane Exampel => CLIENT`. The placeholder stays the same, so drafts
+  written with it restore the corrected name. The run says which placeholders changed and
+  on which line. A name that only gets fuller (`Example` to `Jane Example`) also keeps the
+  placeholder of its role.
+- If the old spelling is no longer on the line, the tool can't tell a correction from
+  another person, so the line gets a new number (`[CLIENT-2]`) and the run says so. Drafts
+  that use `[CLIENT]` still restore the old name. If it is the same person, add the old
+  spelling after a `|` and rerun: both placeholders then restore the corrected name.
 - A line starting with `#` is a comment, and so is anything after ` #` on a line
   (`Jane Example => CLIENT   # met 3/2`).
 
@@ -1127,7 +1136,9 @@ Jane Example | jexample0x@example.me | jexampleOx@example.me | jexampleox@exampl
 ## Restore
 
 `restore <draft> --matter <folder>` swaps placeholders for the primary values in
-`key.csv` and writes `<draft> - restored.<ext>` next to the draft. Supports `.txt`, `.md`
+`key.csv` (for someone in `names.txt`, the first name on their line as of the last run)
+and writes `<draft> - restored.<ext>` next to the draft. After correcting a name, rerun,
+then restore again: copies made earlier keep the old name. Supports `.txt`, `.md`
 and `.docx`. In a Word draft it covers the body, every header and footer (first-page and
 even-page ones too), footnotes, endnotes, comments, tables, text boxes and content controls,
 and keeps the formatting; a placeholder split across Word runs takes the formatting it

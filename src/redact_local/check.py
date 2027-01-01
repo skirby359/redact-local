@@ -284,9 +284,9 @@ def current_lines(names_path: Path, registry: Registry) -> dict[int, str]:
     out = {}
     if not names_path.is_file():
         return out
-    nf = names.parse(names_path)
+    nf = names.parse(names_path, existing=registry.primary, retired=registry.retired)   # as a run does
     for e in nf.entries:
-        ph = e.placeholder_base or registry.by_ident.get(ident_for("PERSON", e.canonical))
+        ph = e.placeholder_base or registry.by_ident.get(ident_for("PERSON", e.canonical)) or e.known_as
         if ph:
             out[e.line_no] = ph
     for v in nf.values:

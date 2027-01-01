@@ -9,7 +9,8 @@ key.csv has one row per spelling seen:
     category     PERSON, EMAIL, NAME (from names.txt), ...
     value        the spelling as it appeared
     ident        the identity key that spelling maps from
-    primary      "yes" on the row ``restore`` puts back
+    primary      "yes" on the row ``restore`` puts back; "same as BUYER-2" there instead when
+                 the person's names.txt line makes that placeholder now
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ PREFIX = {
     "VALUE": "VALUE",   # a names.txt "VALUE:" line without a role
 }
 FIELDS = ["placeholder", "category", "value", "ident", "primary"]
+SAME_AS = "same as "
 PLACEHOLDER_RE = re.compile(r"\[([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*)\]")
 _NUMBERED = re.compile(r"^(.*)-(\d+)$")
 
@@ -39,6 +41,9 @@ class Registry:
         self.by_ident: dict[str, str] = {}
         self.category: dict[str, str] = {}
         self.primary: dict[str, str] = {}
+        # An earlier placeholder of someone whose names.txt line now makes another one -> that
+        # one. It restores the same name, so old drafts still work, and no line goes back to it.
+        self.retired: dict[str, str] = {}
         self.rows: dict[str, dict[str, str]] = defaultdict(dict)  # placeholder -> {value: ident}
         self.links: dict[str, str] = {}
         self.new: set[str] = set()
@@ -62,8 +67,11 @@ class Registry:
                 self.rows[ph].setdefault(value, ident)
                 if ident:
                     self.by_ident.setdefault(ident, ph)
-                if (row.get("primary") or "").lower() == "yes":
+                mark = row.get("primary") or ""
+                if mark.lower() == "yes" or mark.startswith(SAME_AS):
                     self.primary[ph] = value
+                    if mark.startswith(SAME_AS):
+                        self.retired[ph] = mark[len(SAME_AS):]
 
     def save(self) -> None:
         # Settle primaries: the names.txt spelling wins; otherwise an existing
@@ -88,7 +96,8 @@ class Registry:
                             "category": self.category.get(ph, ""),
                             "value": value,
                             "ident": ident,
-                            "primary": "yes" if value == self.primary.get(ph) else "",
+                            "primary": "" if value != self.primary.get(ph)
+                            else f"{SAME_AS}{self.retired[ph]}" if ph in self.retired else "yes",
                         })
             os.replace(tmp, self.path)
         finally:
@@ -130,6 +139,29 @@ class Registry:
         if primary:
             self._fixed_primary[ph] = primary
         return ph
+
+    def claim(self, ident: str, ph: str) -> None:
+        """Give an identity a placeholder the key already has, unless it has its own."""
+        self.by_ident.setdefault(ident, ph)
+
+    def rename(self, ph: str, value: str) -> None:
+        """``restore`` puts back ``value`` for ``ph`` from now on. Its other spellings stay."""
+        if ph in self.rows:
+            self._fixed_primary[ph] = value
+
+    def follow_lines(self, names_file) -> None:
+        """Take over what names.txt (a ``names.NamesFile`` parsed against this key) says now
+        about the people the key already has: corrected names, and which placeholder is theirs."""
+        from redact_local.detect import ident_for
+
+        for e in [*names_file.entries, *names_file.values]:
+            self.retired.pop(e.placeholder_base or getattr(e, "known_as", None), None)
+        for e in names_file.entries:
+            if e.known_as:
+                self.claim(ident_for("PERSON", e.canonical), e.known_as)
+        for ph, (name, _line) in names_file.renamed.items():
+            self.rename(ph, name)
+        self.retired.update(names_file.retired)
 
     def restore_map(self) -> dict[str, str]:
         out = {}

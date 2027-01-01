@@ -102,6 +102,11 @@ class RunResult:
     left_in: tuple[int, int] = (0, 0)  # opt-in: (occurrences, distinct values) left in the output
     pending: int = 0                  # opt-in: listed values still redacted until the user saves names.txt
     client_seeded: bool = False       # an active CLIENT line was added from the matter folder's name
+    # names.txt lines whose first name changed since the last run (placeholders and line numbers
+    # only): placeholders that now restore another name, as (placeholder, line), and role lines
+    # taken for someone new, as (line, new placeholder, the role's placeholders no line has).
+    renamed: list[tuple[str, int]] = field(default_factory=list)
+    relabeled: list[tuple[int, str, list[str]]] = field(default_factory=list)
     # Private (source names): which sources this pass found new or changed since the last run,
     # and which unchanged ones it kept as they were or wrote again. The console counts them.
     reuse: dict = field(default_factory=dict)
@@ -918,7 +923,8 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
             names.seed_client(names_path, surname)
             client_seeded = True
     registry = Registry(private / "key.csv")
-    names_file = names.parse(names_path, existing=registry.primary)
+    names_file = names.parse(names_path, existing=registry.primary, retired=registry.retired)
+    registry.follow_lines(names_file)
 
     # Opt-in: which commented-out lines the user has seen. A matter that was run before
     # opt-in (a key, a names.txt, no state file) stays all-redacted until --convert: its
@@ -1367,7 +1373,9 @@ def _run(matter, scope, private, out_dir, log_path, profile_name, config, sugges
         blocked=[{"module": a["module"], "call": a["call"]} for a in blocked],
         names_suggested=suggested, names_suggest_failed=suggest_failed,
         opt_in=opt_in, legacy_names=legacy_names, left_in=left_in, pending=len(pending),
-        client_seeded=client_seeded, copies=make_copies, reuse={k: set(v) for k, v in reuse.items()},
+        client_seeded=client_seeded, copies=make_copies,
+        renamed=[(ph, line) for ph, (_name, line) in names_file.renamed.items()],
+        relabeled=list(names_file.relabeled), reuse={k: set(v) for k, v in reuse.items()},
     )
 
 
