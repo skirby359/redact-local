@@ -101,11 +101,16 @@ class NameEntry:
     aliases: list[Alias]
     role: str | None = None
     placeholder_base: str | None = None  # "[CLIENT]" stem without brackets, after numbering
+    known_as: str | None = None  # without a role: the "PERSON-n" key.csv already has for this person
 
     @property
     def canonical(self) -> str:
         names = [a.text for a in self.aliases if a.kind == "name"]
         return names[0] if names else self.aliases[0].text
+
+    @property
+    def spellings(self) -> list[str]:
+        return [a.text for a in self.aliases if a.kind == "name"]
 
 
 @dataclass
@@ -120,6 +125,10 @@ class ValueEntry:
     @property
     def canonical(self) -> str:
         return self.forms[0]
+
+    @property
+    def spellings(self) -> list[str]:
+        return self.forms
 
 
 KEEP_ROLE = "KEEP"
@@ -146,6 +155,14 @@ class NamesFile:
     withhold_pages: list[tuple[str, set[int] | None]] = field(default_factory=list)
     # "VALUE: Example Widgets Inc => EMPLOYER": redacted whole (detect.Engine).
     values: list[ValueEntry] = field(default_factory=list)
+    # Placeholders key.csv has under a name that is now another spelling on one line, or that
+    # the line's first name fills out: placeholder -> (the line's first name, its line number).
+    renamed: dict[str, tuple[str, int]] = field(default_factory=dict)
+    # Of a person on one of these lines: an earlier placeholder -> the one the line makes now.
+    retired: dict[str, str] = field(default_factory=dict)
+    # Role lines given a new number although the role has placeholders no line answers to any
+    # more: (line number, new placeholder, those placeholders).
+    relabeled: list[tuple[int, str, list[str]]] = field(default_factory=list)
 
 
 # "PAGES 6-7, 9: Loan docs" or "PAGES ALL: scan of licence"
@@ -215,8 +232,9 @@ def _classify(alias: str) -> Alias:
     return Alias(_strip_quotes(a), "name")
 
 
-def parse(path: Path, existing: dict[str, str] | None = None) -> NamesFile:
-    """Read names.txt. ``existing`` maps placeholders already in key.csv to their values."""
+def parse(path: Path, existing: dict[str, str] | None = None, retired: dict[str, str] | None = None) -> NamesFile:
+    """Read names.txt. ``existing`` maps placeholders already in key.csv to their values, and
+    ``retired`` those a person's line no longer makes to the one it makes instead."""
     nf = NamesFile(exists=path.is_file())
     if not nf.exists:
         return nf
@@ -283,16 +301,21 @@ def parse(path: Path, existing: dict[str, str] | None = None) -> NamesFile:
             nf.identifier_forms.setdefault(noted, []).extend(a.text.strip() for a in aliases)
             continue
         nf.entries.append(NameEntry(no, aliases, role))
-    assign_placeholders(nf, existing or {})
+    assign_placeholders(nf, existing or {}, retired or {})
     return nf
 
 
-def assign_placeholders(nf: NamesFile, existing: dict[str, str]) -> None:
+def assign_placeholders(nf: NamesFile, existing: dict[str, str], retired: dict[str, str]) -> None:
     """Give each role entry its placeholder, keeping the ones key.csv already has.
 
     A role used once is ``[ROLE]``; a shared role is numbered. Numbers stick to
     the person (matched by their first alias), so adding someone to names.txt
     never renumbers the people already there, and old drafts still restore.
+
+    A person whose first alias was corrected keeps their number too, when the old name is
+    still on the line or the new one fills it out, and no other line of the role could claim
+    it (see ``_answers_to``). Otherwise the line counts as someone new, and ``nf.relabeled``
+    says so: two different people must never end up under one placeholder.
     """
     by_role: dict[str, list[NameEntry | ValueEntry]] = defaultdict(list)
     for e in [*nf.entries, *nf.values]:
@@ -302,15 +325,23 @@ def assign_placeholders(nf: NamesFile, existing: dict[str, str]) -> None:
         pattern = re.compile(rf"{re.escape(role)}(?:-\d+)?")
         taken = {ph: v for ph, v in existing.items() if pattern.fullmatch(ph)}
         claimed: set[str] = set()
-        fresh: list[NameEntry] = []
+        fresh: list[NameEntry | ValueEntry] = []
         for e in entries:
             key = normalize_term(e.canonical)
-            match = next((ph for ph, v in sorted(taken.items()) if ph not in claimed and normalize_term(v) == key), None)
+            match = next((ph for ph in _in_order(taken, retired)
+                          if ph not in claimed and normalize_term(taken[ph]) == key), None)
             if match:
                 e.placeholder_base = match
                 claimed.add(match)
             else:
                 fresh.append(e)
+        for ph in _in_order(set(taken) - claimed - set(retired)):
+            same = [e for e in entries if _answers_to(e, taken[ph], filled_out=True)]
+            if len(same) == 1 and same[0] in fresh:
+                same[0].placeholder_base = ph
+                claimed.add(ph)
+                fresh.remove(same[0])
+        unanswered = _in_order(set(taken) - claimed - set(retired))
         used = set(taken) | claimed
         if len(entries) == 1 and fresh and role not in used:
             fresh[0].placeholder_base = role
@@ -321,6 +352,83 @@ def assign_placeholders(nf: NamesFile, existing: dict[str, str]) -> None:
                 n += 1
             e.placeholder_base = f"{role}-{n}"
             used.add(e.placeholder_base)
+            if unanswered:
+                nf.relabeled.append((e.line_no, e.placeholder_base, unanswered))
+    _know_people(nf, existing, retired)
+    _find_renamed(nf, existing, retired)
+
+
+_PERSON_LABEL = re.compile(r"PERSON-\d+")
+
+
+def _in_order(labels, retired=()) -> list[str]:
+    """[ROLE] before [ROLE-2] before [ROLE-10], and those in ``retired`` after the rest."""
+    def number(ph: str) -> tuple[bool, int, str]:
+        m = re.search(r"-(\d+)$", ph)
+        return (ph in retired, int(m.group(1)) if m else 0, ph)
+
+    return sorted(labels, key=number)
+
+
+def _name_words(name: str) -> list[str]:
+    return re.findall(r"[^\W_]+", name.casefold())
+
+
+def _answers_to(entry: NameEntry | ValueEntry, old: str, filled_out: bool = False) -> bool:
+    """Whether the line lists ``old`` as one of its spellings or, with ``filled_out``, starts
+    with a name that has every word of it ("Example", now "Jane Example"). A corrected
+    spelling with the old one gone from the line answers to neither: from here it can't be
+    told from another person's name."""
+    if normalize_term(old) in {normalize_term(s) for s in entry.spellings}:
+        return True
+    words = _name_words(old)
+    return filled_out and bool(words) and set(words) <= set(_name_words(entry.canonical))
+
+
+def _know_people(nf: NamesFile, existing: dict[str, str], retired: dict[str, str]) -> None:
+    """The [PERSON-n] of each line without a role, when key.csv has one under its first name
+    or (that one being no other line's) under another spelling on it. Every name a run finds
+    gets such a placeholder, not just the listed ones, so a name that only fills the old one
+    out is not enough here: "Jane" in a file may be someone else."""
+    people = [e for e in nf.entries if not e.role]
+    taken = {ph: v for ph, v in existing.items() if _PERSON_LABEL.fullmatch(ph)}
+    first = {}
+    for ph in _in_order(taken, retired):
+        first.setdefault(normalize_term(taken[ph]), ph)
+    for e in people:
+        e.known_as = first.get(normalize_term(e.canonical))
+    claimed = {e.known_as for e in people}
+    for ph in _in_order(set(taken) - claimed - set(retired)):
+        same = [e for e in nf.entries if _answers_to(e, taken[ph])]
+        if len(same) == 1 and not same[0].role and not same[0].known_as:
+            same[0].known_as = ph
+
+
+def _find_renamed(nf: NamesFile, existing: dict[str, str], retired: dict[str, str]) -> None:
+    """Fill ``nf.renamed`` and ``nf.retired``. Besides the placeholder a line has now, an
+    earlier one of the same person counts ([PERSON-4] before the line had a role, [BUYER]
+    where the corrected name became [BUYER-2]): a draft that uses it should restore the
+    corrected name as well."""
+    entries = [*nf.entries, *nf.values]
+    now = {e.placeholder_base or getattr(e, "known_as", None): e for e in entries}
+    for ph in _in_order(existing):
+        old, e = existing[ph], now.get(ph) or now.get(retired.get(ph, ""))
+        if e is None:
+            # One word is too little to go by: it may be anyone's, and a draft may use it for
+            # half of a name.
+            role = re.sub(r"-\d+$", "", ph)
+            if len(_name_words(old)) < 2:
+                continue
+            same = [x for x in entries if _answers_to(x, old)
+                    and (x.role == role or (_PERSON_LABEL.fullmatch(ph) and isinstance(x, NameEntry)))]
+            if len(same) != 1:
+                continue
+            e = same[0]
+        label = e.placeholder_base or getattr(e, "known_as", None)
+        if label and label != ph:
+            nf.retired[ph] = label
+        if e.canonical != old:
+            nf.renamed[ph] = (e.canonical, e.line_no)
 
 
 def write_template(path: Path) -> None:

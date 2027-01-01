@@ -128,6 +128,24 @@ def _print_blocked(blocked: list[dict]) -> None:
     print("  before trusting the tool. Details (incl. target) are in the private run.log.")
 
 
+def _print_changed_names(changed, blocks) -> None:
+    """names.txt lines whose first name changed: placeholders and line numbers, never a name."""
+    renamed = {ph: blocks.moved([line], at)[0] for at, pairs, _new in changed for ph, line in pairs}
+    if renamed:
+        shown = [f"[{ph}] (line {line})" for ph, line in list(renamed.items())[:10]]
+        more = f" and {len(renamed) - 10} more" if len(renamed) > 10 else ""
+        print(f"names.txt: {_plural(len(renamed), 'placeholder')} now {'restores' if len(renamed) == 1 else 'restore'} "
+              f"the name its line starts with: {', '.join(shown)}{more}")
+        print("  Copies restored earlier still have the old name. Run restore again for the drafts you use.")
+    for at, _pairs, new in changed:
+        for line, ph, old in new:
+            was = " or ".join(f"[{p}]" for p in old)
+            print(f"names.txt: line {blocks.moved([line], at)[0]} is now [{ph}], not {was}: the name the role had "
+                  "before is not on the line, so this was taken for someone else")
+            print(f"  A draft that uses {was} still restores the old name. If it is the same person, add the old "
+                  "spelling to the line after a | and rerun.")
+
+
 def cmd_run(args) -> int:
     from redact_local import pipeline
 
@@ -157,16 +175,20 @@ def cmd_run(args) -> int:
     # Every pass and every round of fixes adds to one NEW block and one FOUND BY CHECK block in
     # names.txt, not a block each.
     blocks = names.RunBlocks()
+    # What each pass found changed on names.txt lines, with the blocks mark its line numbers are as of.
+    changed: list[tuple[int, list, list]] = []
     started = time.perf_counter()
     with _quiet(log_path):
         try:
             def once():
                 nonlocal rounds
+                at = blocks.mark()
                 res = pipeline.run(args.path, args.profile, args.config, suggest_names=args.suggest_names,
                                    convert=args.convert, copies=not args.no_copies, use_cache=not args.no_cache,
                                    full_review=args.full_review, blocks=blocks)
                 rounds += 1
                 passes.append(res.reuse)
+                changed.append((at, res.renamed, res.relabeled))
                 for k, v in (res.summary.get("timing") or {}).items():
                     if k in spent:
                         spent[k] += v
@@ -282,6 +304,7 @@ def cmd_run(args) -> int:
         print(uncomment)
     elif args.suggest_names and not result.names_suggest_failed:
         print("names.txt: no new people to suggest.")
+    _print_changed_names(changed, blocks)
     if result.client_seeded:
         print("names.txt: an active CLIENT line was added from the first word of the matter folder's name.")
         print("  Add the client's first name to that line, or delete the line if it is not the client's surname.")
@@ -439,8 +462,8 @@ def cmd_roles(args) -> int:
     spellings = {ph: [v for v in [reg.primary.get(ph), *values] if v] for ph, values in reg.rows.items()}
     # Which placeholder each active line produces now (a line's "# [PERSON-n]" note can be stale).
     current = {}
-    for e in names.parse(names_path).entries:
-        ph = e.placeholder_base or reg.by_ident.get(ident_for("PERSON", e.canonical))
+    for e in names.parse(names_path, existing=reg.primary, retired=reg.retired).entries:
+        ph = e.placeholder_base or reg.by_ident.get(ident_for("PERSON", e.canonical)) or e.known_as
         if ph:
             current[e.line_no] = ph
     result = names.set_roles(names_path, assignments, spellings, current)
